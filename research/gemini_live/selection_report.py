@@ -122,7 +122,8 @@ def trial_row(raw):
                cpu_ns=report['local_process']['cpu_ns_through_last_sample'])
     speech_pcm = sum(s.get('verified_bytes',0) for s in speech)
     row['verified_pcm_bytes'] = speech_pcm
-    row.update({f'unrequested_pcm_{key}':report['pcm'].get(f'unrequested_{key}',0) for key in ('chunks','bytes','seconds')})
+    for category in ('unrequested','ambiguous'):
+        row.update({f'{category}_pcm_{key}':report['pcm'].get(f'{category}_{key}',0) for key in ('chunks','bytes','seconds')})
     for percentile in ('p50','p95','p99'):
         row[f'scene_to_correct_{percentile}_s'] = report['latency_s']['scene_to_correct'][percentile]
     return row, speech
