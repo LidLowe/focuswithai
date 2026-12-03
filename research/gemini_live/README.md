@@ -73,6 +73,40 @@ event is observable independently of marker recognition in the transcript.
   two sockets within its own trial. Run quota comparisons separately with a
   single socket. Role-specific bytes and setup latency come from the wire trace.
 
+## Final architecture comparison
+
+```powershell
+python lab.py --profile probe --seed 1830 --output results/selection-probe --cases selection-a selection-b selection-c selection-d
+python lab.py --profile benchmark --seed 1831 --output results/selection-benchmark --cases selection-a selection-b selection-c selection-d
+python lab.py --profile handover --seed 1832 --output results/selection-handover --cases selection-b selection-go-away-immediate
+python selection_report.py results/selection-probe results/selection-benchmark results/selection-handover --output results/selection-report
+```
+
+The benchmark schedules three independent attempts per architecture in seeded
+order, with at least 75 seconds and one trial at a time. D uses an observer
+and a speaker within its own trial; the speaker gets only text for its speech
+requests. The active project limit is carried as operator telemetry
+(`--project-input-tpm`). The rolling proxy remains a local estimate. A failed
+quota attempt is exported and retried once after at least 120 seconds, or a
+longer provider retry hint. Take other clients on the project offline before
+starting. No synthetic quota prefill is used for this comparison.
+
+The scheduler samples each fixture at 1 FPS, sends a changed scene or an
+eight-second static refresh, and gives the proactive path 850 ms after the
+first eligible frame. A six-second fallback requests an assessment on a fresh
+copy of the active fixture with a separate request ID. Busy turns block
+explicit requests; source timing and acceptance are reported separately.
+Speech uses a unique marker for each request. The export counts speech as
+verified when exact provider transcription, PCM, dispatch and observation
+identity match. Reported PCM alone only qualifies as ambiguous evidence.
+
+The handover experiment uses two longer silent-observer trials and holds the
+rest of the configuration fixed. The deadline arm keeps receiving the wire
+until five seconds before an announced deadline or until actual closure, and
+keeps the earliest deadline across repeated notices. A resumption handle is
+used when available. With no `GoAway`, that trial contributes no direct
+comparison of handover policies. [GoAway semantics](https://aistudio.google.com/docs/live-api/session-management#goaway-message)
+
 ## Quota comparison
 
 `quota_replay.py` runs the same six scenes with the same settings after a

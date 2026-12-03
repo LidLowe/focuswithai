@@ -3,9 +3,31 @@ import unittest
 from metrics import SECOND, percentiles, quota_window_samples, summarize
 from protocol import case_config, setup, terminal
 from quota import provider_diagnostics, reason_category, rolling_prompt_proxy, safe_message
+from selection import fallback_due, handover_at, selection_marker
+from selection_report import speech_report
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_selection_arms_share_schedule_and_resume_support(self):
+        arms = [case_config(f'selection-{name}', 'benchmark') for name in 'abcd']
+        self.assertTrue(all(a['cadence']==arms[0]['cadence'] and a['episodes']==30 for a in arms))
+        self.assertEqual([a['voice_mode'] for a in arms], ['tool','none','separate_turn','separate_socket'])
+        self.assertTrue(all('sessionResumption' in setup(a, 'observer') for a in arms))
+
+    def test_fallback_waits_for_new_frame_or_activity_age(self):
+        self.assertFalse(fallback_due(.8, 0, None, None, .02))
+        self.assertFalse(fallback_due(1, 0, None, None, None))
+        self.assertTrue(fallback_due(.88, 0, None, None, .02))
+        self.assertFalse(fallback_due(7, 0, 1, 2, .02))
+        self.assertTrue(fallback_due(8, 0, 1, 2, .02))
+
+    def test_go_away_deadline_and_distinct_voice_markers(self):
+        self.assertEqual(handover_at(10, '300s'), 305)
+        self.assertEqual(handover_at(10, '1.5s'), 10)
+        self.assertEqual(handover_at(10, 'unknown'), 10)
+        phrases = {selection_marker({'route':route, 'episode':e}) for route in ('manual','proactive') for e in range(30)}
+        self.assertEqual(len(phrases), 60)
+
     def test_terminal_uses_interaction_status(self):
         self.assertFalse(terminal({'turnComplete': True, 'interactionStatus': 'IN_PROGRESS'}))
         self.assertFalse(terminal({'generationComplete': True}))
@@ -27,6 +49,19 @@ class ProtocolTests(unittest.TestCase):
 
 
 class MetricsTests(unittest.TestCase):
+    def test_speech_attribution_requires_identity_and_complete_marker(self):
+        base = {'voice':'0:manual', 'route':'manual', 'episode':0, 'socket':'observer-1', 'generation':0}
+        trace = [{**base,'kind':'voice_requested','ns':0},
+                 {**base,'kind':'voice_authorized','ns':1,'reference':'R1'},
+                 {**base,'kind':'explicit','ns':2},
+                 {**base,'kind':'local_idle','ns':3},
+                 {**base,'kind':'pcm','generation':1,'ns':4,'bytes':32},
+                 {**base,'kind':'voice_transcript_match','generation':1,'ns':5,'exact':False}]
+        self.assertEqual(speech_report(trace)[0]['status'], 'ambiguous')
+        trace[-1]['exact'] = True
+        derived = speech_report(trace)[0]
+        self.assertEqual((derived['status'], derived['terminal_ns'], derived['first_pcm_ns']), ('verified',3,4))
+
     def test_failed_episodes_and_native_audio_after_terminal(self):
         socket = 'observer-1'
         e = [

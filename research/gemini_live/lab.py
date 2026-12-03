@@ -21,6 +21,7 @@ from protocol import (ASSESSMENT, ENDPOINT, HERE, LABELS, MATRIX, TOOL, VOICE_MA
                       client_text, instruction, preamble, setup, spoken_label, terminal,
                       transcript_words, usage_metadata)
 from quota import provider_diagnostics, reason_category, safe_message
+from selection import feed_selection, handover_at, selection_marker
 
 
 CONNECTING_SOCKET = ContextVar('connecting_socket', default=None)
@@ -78,6 +79,11 @@ class Trial:
     def elapsed(self):
         return (time.perf_counter_ns() - self.started) / 1e9
 
+    def sample_resources(self):
+        memory = working_set()
+        if memory is not None:
+            self.event('process_sample', working_set_bytes=memory, cpu_ns=time.process_time_ns()-self.cpu_started)
+
     def episode(self):
         return min(self.config['episodes'] - 1, int(self.elapsed() / self.config['scene_seconds']))
 
@@ -94,6 +100,10 @@ class Trial:
             self.voices[voice] = self.event('voice_requested', episode=episode, voice=voice, route=kind)
         return voice
 
+    def marker(self, voice):
+        record = self.voices[voice]
+        return selection_marker(record) if self.config.get('schedule') else VOICE_MARKERS[record['route']]
+
     async def voice_turn(self, voice):
         record = self.voices[voice]
         if 'dispatched' in record or not self.speaker.ready or self.speaker.busy:
@@ -101,7 +111,11 @@ class Trial:
         if record['episode'] != self.episode():
             return False
         record['dispatched'] = True
-        await self.speaker.request('Voice request. Speak exactly: ' + VOICE_MARKERS[record['route']] + '.',
+        context = ''
+        if self.config.get('schedule'):
+            context = (' Current task: compare transient responses of RC, RL and RLC circuits.'
+                       ' Treat the requested words as the full response.')
+        await self.speaker.request('Voice request. Speak exactly: ' + self.marker(voice) + '.' + context,
                                    episode=record['episode'], voice=voice, purpose='voice')
         return True
 
@@ -145,6 +159,9 @@ class Trial:
         return row
 
     async def feed(self):
+        if self.config.get('schedule') == 'selection':
+            await feed_selection(self)
+            return
         last = self.elapsed()
         scene_seconds = self.config['scene_seconds']
         for slot in range(self.seconds):
@@ -165,9 +182,7 @@ class Trial:
                 self.event('frame_suppressed', episode=ep, slot=slot, reason='late_slot')
                 continue
             if slot % 5 == 0:
-                memory = working_set()
-                if memory is not None:
-                    self.event('process_sample', working_set_bytes=memory, cpu_ns=time.process_time_ns()-self.cpu_started)
+                self.sample_resources()
             if self.observer.busy_since is not None and now - self.observer.busy_since >= 25:
                 if not self.observer.force_close:
                     self.event('stall', socket=self.observer.id, generation=self.observer.turn, seconds=now-self.observer.busy_since)
@@ -261,6 +276,7 @@ class Socket:
         self.transcript = ''
         self.received_ns = None
         self.quota_retry_seconds = 0
+        self.handover_at = None
 
     def event(self, kind, **values):
         return self.trial.event(kind, socket=self.id, generation=self.turn, **values)
@@ -325,8 +341,10 @@ class Socket:
         await self.write(client_text(data, image), 'explicit', episode=episode, reference=self.request_ref,
                          voice=voice, purpose=purpose, has_jpeg=image is not None, captured_ns=captured_ns)
 
-    def grant(self, voice):
-        row = self.event('voice_authorized', voice=voice, route=self.trial.voices[voice]['route'])
+    def grant(self, voice, call=None):
+        record = self.trial.voices[voice]
+        row = self.event('voice_authorized', voice=voice, route=record['route'], episode=record['episode'],
+                         reference=record.get('reference'), call=call)
         self.voice_grants.append(row)
 
     def voice_active(self):
@@ -344,8 +362,10 @@ class Socket:
                 continue
             ident = self.raw_calls.setdefault(raw_id, f'{self.id}:{len(self.raw_calls)+1}')
             ids.append(ident)
-            args = call.get('args') or {}
-            assessed = args.get('assessment') or {}
+            args = call.get('args')
+            args = args if isinstance(args, dict) else {}
+            assessed = args.get('assessment')
+            assessed = assessed if isinstance(assessed, dict) else {}
             label = assessed.get('classification')
             if not isinstance(label, str) or label not in LABELS:
                 label = None
@@ -359,6 +379,7 @@ class Socket:
             voice = None
             if result['accepted'] and result['label'] == 'OFF_TASK' and result['expected'] == 'OFF_TASK' and self.config['voice_mode'] != 'none':
                 candidate = self.trial.queue_voice('proactive', result['episode'])
+                self.trial.voices[candidate].setdefault('reference', result['reference'])
                 if self.config['voice_mode'] == 'tool' and 'dispatched' not in self.trial.voices[candidate]:
                     voice = candidate
             if result['accepted'] and self.voice_for_tool and result['source'] == 'explicit':
@@ -370,8 +391,9 @@ class Socket:
                     response['reason'] = result['reason']
             if voice:
                 self.trial.voices[voice]['dispatched'] = True
-                self.grant(voice)
-                response.update(commentary_text=VOICE_MARKERS[self.trial.voices[voice]['route']],
+                self.trial.voices[voice].setdefault('reference', result['reference'])
+                self.grant(voice, ident)
+                response.update(commentary_text=self.trial.marker(voice),
                                 instruction='Speak only commentary_text once, then end this response.')
             reply = {'id': raw_id, 'name': TOOL, 'response': response}
             if self.config['scheduling']:
@@ -380,7 +402,8 @@ class Socket:
         if responses:
             await self.write({'toolResponse': {'functionResponses': responses}}, 'tool_ack', calls=ids,
                              outcomes=[{k: r['response'][k] for k in ('accepted', 'reason', 'speak') if k in r['response']}
-                                       for r in responses], scheduling=[r.get('scheduling') for r in responses])
+                                       for r in responses], scheduling=[r.get('scheduling') for r in responses],
+                             voice_ids=[g['voice'] for g in self.voice_grants if g['generation'] == self.turn])
 
     def content(self, content):
         if content.get('modelTurn') or content.get('interactionStatus') == 'IN_PROGRESS':
@@ -410,8 +433,13 @@ class Socket:
     def complete(self):
         words = transcript_words(self.transcript)
         for grant in reversed(self.voice_grants[-12:]):
-            if VOICE_MARKERS[grant['route']] in words:
+            eligible = not self.config.get('schedule') or (grant['episode'] == self.trial.episode()
+                       and self.trial.elapsed()*1e9 - grant['ns'] <= 12e9)
+            marker = self.trial.marker(grant['voice'])
+            match = words == marker if self.config.get('schedule') else marker in words
+            if eligible and match:
                 self.event('voice_transcript_match', voice=grant['voice'], authorization_ns=grant['ns'],
+                           exact=words == marker,
                            crossed_terminal=grant['generation'] != self.turn)
                 break
         if not self.config['tools'] and self.role == 'observer':
@@ -426,6 +454,8 @@ class Socket:
 
     async def listen(self):
         while self.trial.elapsed() < self.trial.seconds:
+            if self.handover_at is not None and self.trial.elapsed() >= self.handover_at:
+                self.force_close = self.force_close or 'go_away_deadline'
             if self.force_close:
                 reason, self.force_close = self.force_close, None
                 self.event('recovery', reason=reason, handle_present=bool(self.handle))
@@ -461,8 +491,15 @@ class Socket:
                     self.handle = received
                 self.provider_event('resumption_update', resumable=bool(update.get('resumable')), handle_present=bool(received))
             if 'goAway' in payload:
-                self.provider_event('go_away', time_left=payload['goAway'].get('timeLeft'))
-                raise Reopen()
+                time_left = payload['goAway'].get('timeLeft')
+                self.provider_event('go_away', time_left=time_left)
+                if self.config.get('go_away') != 'deadline':
+                    self.event('recovery', reason='go_away_immediate', handle_present=bool(self.handle))
+                    raise Reopen()
+                last = self.handover_at
+                proposed = handover_at(self.trial.elapsed(), time_left)
+                self.handover_at = min(last, proposed) if last is not None else proposed
+                self.event('go_away_handover', at_seconds=self.handover_at)
 
     def record_close(self, event, code, reason):
         category = reason_category(reason)
@@ -529,6 +566,7 @@ class Socket:
                 self.ready = self.busy = self.awaiting_terminal = False
                 self.busy_since = self.request_ref = self.voice_for_tool = None
                 self.force_close = None
+                self.handover_at = None
                 self.voice_grants.clear()
                 self.transcript = ''
             retry = self.quota_retry_seconds or (.3 if not failures else min(30, 2 ** (failures-1)))
@@ -582,15 +620,27 @@ async def run_matrix(args):
             print('cooldown', args.cooldown, 'before', name, index, flush=True)
             await asyncio.sleep(args.cooldown)
             print('start', name, index, flush=True)
-            raw = await Trial(name, case_config(name, args.profile), client, key, images).run()
-            raw.update(repetition=index, seed=args.seed, profile=args.profile, parallel_jobs=1, cooldown_seconds=args.cooldown,
-                       environment={'platform': platform.platform(), 'python': platform.python_version(),
-                                    'aiohttp': aiohttp.__version__, 'pillow': PIL.__version__})
-            path = args.output / f'{name}-{index}.json'
-            temporary = path.with_suffix('.tmp')
-            await asyncio.to_thread(temporary.write_text, json.dumps(raw, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
-            temporary.replace(path)
-            print('saved', name, index, len(raw['events']), flush=True)
+            config = case_config(name, args.profile)
+            quota_path = args.output / f'{name}-{index}-quota-attempt.json'
+            for attempt in range(2 if config.get('schedule') and not quota_path.exists() else 1):
+                raw = await Trial(name, config, client, key, images).run()
+                limited = [r for r in raw['events'] if r.get('reason_category') == 'rate_or_quota']
+                retry = bool(limited and config.get('schedule') and not quota_path.exists())
+                raw.update(repetition=index, seed=args.seed, profile=args.profile, parallel_jobs=1,
+                           attempt=2 if quota_path.exists() else 1, cooldown_seconds=args.cooldown,
+                           displayed_project_input_tpm=args.project_input_tpm,
+                           environment={'platform': platform.platform(), 'python': platform.python_version(),
+                                        'aiohttp': aiohttp.__version__, 'pillow': PIL.__version__})
+                path = quota_path if retry else args.output / f'{name}-{index}.json'
+                temporary = path.with_suffix('.tmp')
+                await asyncio.to_thread(temporary.write_text, json.dumps(raw, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+                temporary.replace(path)
+                print('saved', path.name, len(raw['events']), flush=True)
+                if not retry:
+                    break
+                delay = max(120, *(r.get('retry_delay_s', 0) for r in raw['events']))
+                print('quota recovery cooldown', delay, flush=True)
+                await asyncio.sleep(delay)
 
 
 if __name__ == '__main__':
@@ -601,6 +651,7 @@ if __name__ == '__main__':
     parser.add_argument('--seed', type=int, default=901)
     parser.add_argument('--repetitions', type=int, choices=range(1, 8))
     parser.add_argument('--windows-credential')
+    parser.add_argument('--project-input-tpm', type=int, default=65000)
     parser.add_argument('--output', type=Path, default=HERE / 'results' / 'probe')
     options = parser.parse_args()
     if os.name == 'nt':

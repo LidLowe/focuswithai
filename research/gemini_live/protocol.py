@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 from fixtures import GOAL, LABELS, SPRINT
+from selection import CADENCE
 
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +36,8 @@ def case_config(name, profile):
     values.update({key: MATRIX[key] for key in ('model', 'thinking', 'voice')})
     if name == 'd-no-compression':
         values.update(scene_seconds=12, episodes=6)
+    if values.get('schedule'):
+        values.update(cadence=CADENCE, prompt='sprint', voice_verification='exact_unique_marker')
     return values
 
 
