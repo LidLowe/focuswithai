@@ -25,6 +25,10 @@ class LiveGoAway(LiveProtocolError):
     """The provider requested a fresh connection."""
 
 
+class GenerationStalled(LiveProtocolError):
+    """A streaming generation could not make useful progress."""
+
+
 class LivePolicyClose(LiveProtocolError):
     """A policy close after setup. Reconnect only when there is context to send."""
 
@@ -337,13 +341,15 @@ class LiveSession:
 
     async def _watch_assessment(self, generation, transport):
         while self.stream.generation == generation:
-            await asyncio.sleep(1)
+            await asyncio.sleep(.25 if getattr(transport, 'streaming', False) else 1)
             if self.stream.generation != generation:
                 return
             if getattr(transport, 'streaming', False):
-                if transport.turn_started and time.monotonic() - transport.turn_started > self.response_timeout:
+                try:
+                    transport.check_generation(time.monotonic(), self.response_timeout)
+                except GenerationStalled:
                     self._profile_timeout('assessment_timeout')
-                    raise LiveProtocolError('Gemini 4 Live не завершил генерацию до истечения тайм-аута.')
+                    raise
                 continue
             if self.assessment_due and time.monotonic() >= self.assessment_due:
                 self._profile_timeout('assessment_timeout')
@@ -424,6 +430,7 @@ class LiveSession:
             await asyncio.shield(asyncio.gather(*previous, return_exceptions=True))
         failures = policy_failures = 0
         resume_handle = None
+        recovering_stall = False
         while self.stream.generation == generation:
             transport = None
             workers = []
@@ -481,9 +488,14 @@ class LiveSession:
                 go_away = isinstance(err, LiveGoAway)
                 retry_fresh = bool(streaming and used_handle and not transport.setup_complete)
                 if streaming:
-                    resume_handle = None if retry_fresh else transport.resume_handle
+                    stalled = isinstance(err, GenerationStalled)
+                    stalled_after_resume = stalled and used_handle and recovering_stall and transport.last_accepted_at is None
+                    resume_handle = None if retry_fresh or stalled_after_resume else transport.resume_handle
+                    recovering_stall = stalled
                     if retry_fresh and recording:
                         recording.tally('resumption_setup_failed')
+                    if stalled_after_resume and recording:
+                        recording.tally('resumption_stalled')
                 fatal = isinstance(err, LiveSetupError) and not retry_fresh
                 diagnostic = live_error(err)
                 if isinstance(err, LivePolicyClose):

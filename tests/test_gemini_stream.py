@@ -11,7 +11,9 @@ from PIL import Image
 
 from activity_context import Frame
 from gemini_live import REPORT, live_transport
-from live_session import LiveSession
+from gemini_stream import Observation, Phase
+from live_session import GenerationStalled, LiveSession
+from context_stream import Stamp
 from test_gemini_live import ASSESSMENT
 from test_live_session import until
 
@@ -33,6 +35,39 @@ def facts(title):
 
 
 class StreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_duplicate_calls_acknowledge_without_extending_generation(self):
+        transport = live_transport(CONFIG)
+        stamp = Stamp('sprint', 1, 2)
+        transport.current = lambda value: value == stamp
+        transport.latest_frame = object()
+        transport.observations['frame'] = Observation(stamp, 1, 'frame', time.monotonic(), None, 'video')
+        transport.begin_response()
+        call = {'id': 'first', 'name': REPORT, 'args': {'observation_ref': 'frame', 'assessment': ASSESSMENT}}
+        transport.tool_calls([call])
+        initial = transport.acks.popleft()['toolResponse']['functionResponses'][0]['response']
+        self.assertTrue(initial['accepted'])
+        progress = transport.generation.progress
+
+        transport.tool_calls([call, {**call, 'id': 'new-call-same-evidence'}])
+        responses = transport.acks.popleft()['toolResponse']['functionResponses']
+        self.assertEqual(responses[0]['response'], initial)
+        self.assertEqual(responses[1]['response']['reason'], 'duplicate_assessment')
+        self.assertEqual(transport.inbox.qsize(), 1)
+        self.assertEqual(transport.generation.progress, progress)
+        with self.assertRaises(GenerationStalled):
+            transport.check_generation(progress + 5.6, 25)
+        self.assertEqual(transport.generation.phase, Phase.RECOVERY)
+
+    async def test_authorized_audio_has_separate_progress_allowance(self):
+        transport = live_transport(CONFIG)
+        transport.begin_response()
+        generation = transport.generation
+        generation.speech_call = 'authorized'
+        generation.phase = Phase.AUDIO
+        transport.check_generation(generation.progress + 7, 25)
+        with self.assertRaises(GenerationStalled):
+            transport.check_generation(generation.progress + 13, 25)
+
     async def test_video_continues_before_terminal_and_rejects_old_reference(self):
         first_video, second_video, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         acknowledged = []
@@ -145,7 +180,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                     already_cancelled = len(cancellations)
                     session.hold('paused', paused=True)
                     allow_late_packet.set()
-                    await until(lambda: transport.turn_started is None)
+                    await until(lambda: transport.generation is None)
                     self.assertEqual([event.kind for event in outputs], ['COMMENTARY', 'AUDIO'])
                     self.assertEqual(len(cancellations), already_cancelled + 1)
                     self.assertEqual(session.connection_state, 'CONNECTED')
