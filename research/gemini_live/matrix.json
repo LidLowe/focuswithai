@@ -1,0 +1,41 @@
+{
+  "reference_commit": "2e9fb0d",
+  "model": "gemini-4-live",
+  "thinking": "MINIMAL",
+  "voice": "Charon",
+  "default": {"input": "video", "schema": "full", "prompt": "frame", "correlation": "visual", "tools": true, "behavior": "BLOCKING", "ack": "outcome", "scheduling": null, "video_policy": "continuous", "voice_mode": "none", "context": "compressed", "updates": false, "reject_first": false},
+  "cases": {
+    "a-text": {"input": "text", "correlation": "request"},
+    "a-jpeg": {"input": "jpeg", "correlation": "request"},
+    "a-video-no-tool": {"tools": false, "correlation": "none"},
+    "b-outcome": {},
+    "b-original": {"ack": "original"},
+    "b-silent": {"behavior": "NON_BLOCKING", "scheduling": "SILENT"},
+    "b-default": {"behavior": "NON_BLOCKING"},
+    "b-when-idle": {"behavior": "NON_BLOCKING", "scheduling": "WHEN_IDLE", "voice_mode": "tool"},
+    "b-default-voice": {"behavior": "NON_BLOCKING", "voice_mode": "tool"},
+    "b-reject": {"reject_first": true},
+    "b-reject-original": {"reject_first": true, "ack": "original"},
+    "c-pause-generation": {"video_policy": "pause_generation"},
+    "c-pause-ack": {"video_policy": "pause_ack"},
+    "d-fresh": {"context": "fresh"},
+    "d-no-compression": {"context": "uncompressed"},
+    "d-compressed-reconnect": {"context": "compressed_restart"},
+    "d-resume": {"context": "resume"},
+    "d-update": {"updates": true},
+    "e-minimal": {"input": "jpeg", "schema": "minimal", "prompt": "minimal", "correlation": "none"},
+    "e-full-schema": {"input": "jpeg", "prompt": "minimal", "correlation": "none"},
+    "e-correlation": {"input": "jpeg", "prompt": "frame", "correlation": "request"},
+    "e-sprint": {"input": "jpeg", "prompt": "sprint", "correlation": "request"},
+    "e-full-prompt": {"input": "jpeg", "prompt": "focuswithai", "correlation": "request"},
+    "f-untagged": {"correlation": "untagged"},
+    "g-blocking": {"voice_mode": "tool"},
+    "g-single": {"behavior": "NON_BLOCKING", "scheduling": "SILENT", "voice_mode": "separate_turn"},
+    "g-dual": {"behavior": "NON_BLOCKING", "scheduling": "SILENT", "voice_mode": "separate_socket"}
+  },
+  "profiles": {
+    "probe": {"scene_seconds": 12, "episodes": 6, "important_repetitions": 1},
+    "benchmark": {"scene_seconds": 20, "episodes": 30, "important_repetitions": 3}
+  },
+  "important": ["b-original", "b-outcome", "b-silent", "b-default", "c-pause-generation", "c-pause-ack", "g-blocking", "g-single", "g-dual"]
+}

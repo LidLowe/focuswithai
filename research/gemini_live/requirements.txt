@@ -1,0 +1,3 @@
+aiohttp>=3.10,<4
+Pillow>=10.1,<13
+pywin32>=306; sys_platform == "win32"
