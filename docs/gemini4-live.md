@@ -101,6 +101,21 @@ One server `GoAway` led to a successful resume and another assessment. The
 largest reported prompt snapshot was 15,544 tokens. The final snapshot reported
 12,149 prompt tokens, of which 5,582 were marked TEXT and 5,170 IMAGE.
 
+## Stabilization baseline
+
+The uninterrupted 2/2-second replay accepted assessment 158 at 116.441 s.
+It recorded 24 duplicate-or-expired tool calls from 117.264 s to 140.537 s.
+The watchdog triggered at 141.270 s, the resumed socket accepted setup at
+143.103 s and the next correlated assessment arrived at 152.724 s. The old
+timer held explicit work until a terminal event or its hard 25-second limit.
+The older export groups duplicate references and expired evidence together.
+It contains neither tool call IDs nor tool outcome details, so it cannot
+identify the server-side cause of the repeated calls.
+
+Protocol diagnostics now store opaque per-process call and frame references,
+generation starts, acknowledgements and terminal event categories in the
+existing bounded export. The diagnostics omit payload contents.
+
 ## References
 
 - [Live overview](https://aistudio.google.com/docs/live-api)

@@ -215,6 +215,19 @@ class Gemini4LiveTransport(GeminiLiveTransport):
                 await self._send_json(value, trace=trace, reply=reply)
         except TimeoutError:
             raise LiveProtocolError('Gemini 4 Live: истёк тайм-аут отправки.') from None
+        for response in value.get('toolResponse', {}).get('functionResponses', ()):
+            self.protocol_event('tool_ack', call=self.opaque(response['id']))
+
+    @staticmethod
+    def opaque(value):
+        return f'{hash(value) & ((1 << 64) - 1):016x}' if isinstance(value, str) else None
+
+    def protocol_event(self, category, **fields):
+        recording = self.profiler.active if self.profiler else None
+        if recording:
+            binding = self.report_binding or self.request_binding
+            scope = recording.scope(binding.stamp, binding.sequence) if binding else recording.scope(self.foreground_stamp)
+            recording.submit('protocol', category, fields, scope)
 
     def binding(self, event, ref, source, frame=None, requested=None):
         recording = self.profiler.active if self.profiler else None
@@ -252,6 +265,7 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         self.request_binding = binding
         self.turn_started = time.monotonic()
         self.profile_turn = binding.trace
+        self.protocol_event('explicit_generation_start')
         data = self.metadata(event.stamp)
         data.update(request_ref=ref, requested_commentary=requested)
         data['context_updates']['ACTIVITY_DURATION'] = event.data
@@ -309,12 +323,16 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             if isinstance(usage, dict):
                 self.usage_snapshot.update(usage)
             status = content.get('interactionStatus')
+            for key in ('generationComplete', 'turnComplete', 'interrupted'):
+                if content.get(key):
+                    self.protocol_event(key, status=status if status in ('IN_PROGRESS', 'IDLE') else None)
             if status == 'IDLE' or content.get('turnComplete') and status != 'IN_PROGRESS':
                 self.finish_response()
 
     def begin_response(self):
         if self.turn_started is None:
             self.turn_started = time.monotonic()
+            self.protocol_event('proactive_generation_start')
 
     def tool_calls(self, calls):
         replies = []
@@ -322,9 +340,13 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             name, ident = call.get('name'), call.get('id')
             if not isinstance(name, str) or not isinstance(ident, str):
                 raise LiveProtocolError('Gemini 4 Live прислал некорректный toolCall.')
+            args = call.get('args')
+            ref = args.get('observation_ref') if isinstance(args, dict) else None
+            self.protocol_event('tool_call', call=self.opaque(ident), reference=self.opaque(ref),
+                                assessment=name == REPORT)
             response = {'speak': False}
             if name == REPORT:
-                response = self.assess(call.get('args'), ident)
+                response = self.assess(args, ident)
             replies.append({'id': ident, 'name': name, 'response': response})
         if replies:
             if len(self.acks) >= 32:
