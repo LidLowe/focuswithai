@@ -45,8 +45,8 @@ class CommentaryGate:
     def record(self, now, kind):
         self.warnings.append((now, kind))
 
-    def admit(self, kind, result, now, *, active, current, enabled, busy, confirmed,
-              min_confidence, requested=False, returned=False):
+    def allows(self, kind, result, now, *, active, current, enabled, busy, confirmed,
+               min_confidence, requested=False, returned=False):
         checks = (
             (kind not in KINDS, 'invalid kind'),
             (not active or not current, 'inactive or stale observation'),
@@ -75,13 +75,17 @@ class CommentaryGate:
             allowed = returned and result.classification == Classification.ON_TASK and result.confidence >= min_confidence
         else:
             allowed = result.confidence >= min_confidence and (requested or kind == 'START')
-        if allowed:
-            self.last = now
-            if kind == 'START':
-                self.started = True
-            if kind == 'DEVIATION':
-                self.deviations += 1
-                self.last_deviation = now
-        else:
+        if not allowed:
             LOG.debug("Gemini Live commentary rejected: current classification does not allow speech")
         return allowed
+
+    def admit(self, kind, result, now, **conditions):
+        if not self.allows(kind, result, now, **conditions):
+            return False
+        self.last = now
+        if kind == 'START':
+            self.started = True
+        if kind == 'DEVIATION':
+            self.deviations += 1
+            self.last_deviation = now
+        return True

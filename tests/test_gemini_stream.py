@@ -3,7 +3,7 @@ import base64
 import io
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -13,7 +13,7 @@ from activity_context import Frame
 from gemini_live import REPORT, live_transport
 from gemini_stream import AssessmentSchedule, Observation, Phase
 from live_session import GenerationStalled, LiveSession
-from context_stream import Stamp
+from context_stream import ContextStream, Stamp
 from test_gemini_live import ASSESSMENT
 from test_live_session import until
 
@@ -35,6 +35,31 @@ def facts(title):
 
 
 class StreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_consecutive_explicit_assessments_have_new_ids_and_respect_mute(self):
+        config = {**CONFIG, 'activity_send_remote_images': False, 'live_proactive': True}
+        transport = live_transport(config)
+        stream = ContextStream()
+        stream.start('sprint', {})
+        now = time.monotonic()
+        transport.current = lambda stamp: stamp == stream.stamp
+        transport.authorize_commentary = lambda *args: False
+        transport.make_request = lambda data: stream.event('ASSESSMENT_REQUEST', data)
+        transport._write = AsyncMock()
+        await transport.send(stream.event('OBSERVATION', (1, 'foreground_change')))
+        schedule = transport.schedule
+        for offset in (1, 8):
+            sent, _ = await transport.try_assessment(schedule, now + offset, now, now, 'overdue')
+            self.assertTrue(sent)
+            binding = transport.generation.request
+            reply = transport.assess({'observation_ref': binding.ref, 'assessment': ASSESSMENT,
+                                      'commentary_kind': 'START', 'commentary_text': 'Начнём.'}, str(offset))
+            self.assertTrue(reply['accepted'])
+            self.assertFalse(reply['speak'])
+            self.assertEqual(transport.inbox.get_nowait().kind, 'ASSESSMENT')
+            transport.finish_response()
+            self.assertEqual(transport.inbox.get_nowait().kind, 'END')
+        self.assertEqual(transport.assessment_sources['explicit'], 2)
+
     def test_scene_grace_and_urgent_requests_use_independent_deadlines(self):
         schedule = AssessmentSchedule(object(), 100, 'foreground_change', first_video=101)
         self.assertEqual(schedule.next(8), (101.85, 'foreground_change'))

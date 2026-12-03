@@ -64,7 +64,7 @@ class ContextStream:
 
     def event(self, kind, data=None):
         self.sequence += 1
-        recording = self.profiler.active if self.profiler and kind in ('SCREEN_FRAME', 'ACTIVITY_DURATION', 'OBSERVATION') else None
+        recording = self.profiler.active if self.profiler and kind in ('SCREEN_FRAME', 'ACTIVITY_DURATION', 'ASSESSMENT_REQUEST') else None
         return ContextEvent(kind, time.time(), self.stamp, data, self.sequence,
                             clock() if recording else None, recording.id if recording else None)
 

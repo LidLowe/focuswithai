@@ -49,6 +49,7 @@ class Observation:
     trace: TurnTrace | None
     source: str
     requested: str | None = None
+    trigger: str | None = None
 
 
 class Phase(Enum):
@@ -74,6 +75,7 @@ class Generation:
     audio_at: float | None = None
     ack_id: str | None = None
     output_finished: bool = False
+    first_response: float | None = None
 
 
 @dataclass
@@ -136,6 +138,9 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         super().__init__(config, profiler=profiler)
         self.current = lambda _: False
         self.latest_visual = self.refresh_visual = None
+        self.authorize_commentary = None
+        self.make_request = None
+        self.socket_id = secrets.token_hex(4)
         self.resume_handle = None
         self.initial_sprint = None
         self.base_instructions = ''
@@ -147,6 +152,7 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         self.fallback_interval = number(config, 'live_analysis_seconds', 8, 2, 120)
         self.initial_reason = 'sprint_start'
         self.last_image = 0.
+        self.last_metadata = 0.
         self.last_video = None
         self.last_explicit_image = None
         self.last_video_at = None
@@ -260,8 +266,10 @@ class Gemini4LiveTransport(GeminiLiveTransport):
                             if dispatched:
                                 continue
                             deadlines.append(ready)
-                if self.changes_pending and self.generation is None:
+                metadata_due = self.pending_frame is not None and now >= self.last_metadata + 5
+                if (self.changes_pending or metadata_due) and self.generation is None:
                     self.changes_pending = False
+                    self.last_metadata = now
                     await self._write(client_content(self.metadata(stamp), complete=False))
                     continue
                 if self.pending_frame and video_due:
@@ -314,12 +322,17 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         self.protocol_event('assessment_dispatch', reason=reason, delay=round(now-deadline, 4),
                             evidence_wait=round(now-schedule.evidence_wait, 4) if schedule.evidence_wait is not None else None)
         schedule.evidence_wait = None
-        await self.explicit(schedule.event, requested, frame, reference)
+        await self.explicit(self.make_request(schedule.event.data), requested, frame, reference, reason)
         return True, None
 
     def metadata(self, stamp):
+        context = self.context_values.copy()
+        schedule = self.schedule
+        if schedule and schedule.event.stamp == stamp:
+            context['ACTIVITY_DURATION'] = schedule.event.data[0] + max(0, int(time.monotonic() - schedule.started))
         return {'sprint_generation': stamp.generation, 'observation_generation': stamp.observation,
-                'context_updates': self.context_values.copy()}
+                'context_updates': context,
+                'visual_evidence': 'video_stream' if self.pending_frame or self.last_video else 'unavailable'}
 
     async def _write(self, value, *, trace=None, reply=False):
         try:
@@ -346,7 +359,7 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             generation = self.generation
             binding = (generation.assessment or generation.request) if generation else None
             scope = recording.scope(binding.stamp, binding.sequence) if binding else recording.scope(self.foreground_stamp)
-            recording.submit('protocol', category, fields, scope)
+            recording.submit('protocol', category, {'socket': self.socket_id, **fields}, scope)
 
     def measure(self, name, begin, end, binding=None):
         recording = self.profiler.active if self.profiler else None
@@ -369,6 +382,7 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             if self.profiler and self.profiler.active:
                 self.profiler.active.tally('video_encode_failures')
             return
+        tagging_finished = time.monotonic()
         if not self.current(event.stamp) or self.latest_frame is not event:
             return
         # Tool responses arriving while the JPEG was encoded have priority.
@@ -377,7 +391,7 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         if not self.current(event.stamp) or self.latest_frame is not event:
             return
         binding = self.binding(event, ref, 'video', event.data)
-        self.measure('frame_tagging', tagging_started, time.monotonic(), binding)
+        self.measure('frame_tagging', tagging_started, tagging_finished, binding)
         self.observations[ref] = binding
         while len(self.observations) > 12:
             self.observations.popitem(last=False)
@@ -388,11 +402,12 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             self.schedule.first_video = self.last_image
             self.measure('scene_to_first_video', self.schedule.started, self.last_image, binding)
 
-    async def explicit(self, event, requested, frame, reference=None):
+    async def explicit(self, event, requested, frame, reference=None, reason=None):
         if not self.current(event.stamp):
             return
         ref = 'R' + secrets.token_hex(4).upper()
         binding = self.binding(event, ref, 'explicit', frame, requested)
+        binding.trigger = reason
         now = time.monotonic()
         self.generation = Generation(now, now, request=binding)
         self.profile_turn = binding.trace
@@ -402,8 +417,7 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         data['visual_evidence'] = ('recent_video' if reference else 'attached' if frame else 'unavailable')
         if reference:
             data['visual_ref'] = reference
-        age = time.monotonic() - self.schedule.started if self.schedule and self.schedule.event == event else 0
-        data['context_updates']['ACTIVITY_DURATION'] = event.data[0] + max(0, int(age))
+        self.last_metadata = now
         self.changes_pending = False
         await self._write(client_content(data, frame.data if frame and not reference else None, complete=True), trace=binding.trace)
         if frame and not reference:
@@ -452,6 +466,10 @@ class Gemini4LiveTransport(GeminiLiveTransport):
                 handle = update.get('newHandle')
                 if update.get('resumable') and isinstance(handle, str) and handle and len(handle) <= 32768:
                     self.resume_handle = handle
+            generation = self.generation
+            if generation and generation.first_response is None and ('serverContent' in message or 'toolCall' in message):
+                generation.first_response = self.last_server_at
+                self.measure('generation_first_response', generation.started, self.last_server_at, generation.request)
             if 'toolCall' in message:
                 self.begin_response()
                 self.tool_calls(message['toolCall'].get('functionCalls', []))
@@ -552,7 +570,11 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         generation = self.generation
         binding = generation.request
         if binding and binding.ref != ref:
-            return self.rejection('request_reference_mismatch')
+            proactive = self.observations.get(ref)
+            if not proactive or proactive.stamp != binding.stamp or binding.trigger in ('manual', 'confirmation'):
+                return self.rejection('request_reference_mismatch')
+            self.protocol_event('proactive_during_explicit')
+            binding = proactive
         if binding is None:
             binding = self.observations.get(ref)
         if binding is None:
@@ -570,7 +592,7 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             return self.rejection('assessment_already_accepted')
         raw = json.dumps(args.get('assessment'), ensure_ascii=False)
         try:
-            Result.parse(raw)
+            result = Result.parse(raw)
         except (ValueError, TypeError):
             if binding.trace:
                 binding.trace.assessment('classifications_failed', category='invalid_assessment')
@@ -590,7 +612,9 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         self.emit(binding, 'ASSESSMENT', raw)
         kind = args.get('commentary_kind')
         line = clean(args.get('commentary_text'), 300)
-        if isinstance(kind, str) and kind in KINDS and line and (binding.requested == kind or self.allow_commentary):
+        requested = binding.requested == kind
+        if (isinstance(kind, str) and kind in KINDS and line and (requested or self.allow_commentary)
+                and (not self.authorize_commentary or self.authorize_commentary(binding.stamp, result, kind, requested))):
             generation.speech_call = call_id
             self.emit(binding, 'COMMENTARY', {'kind': kind, 'text': line, 'rate': RATE})
             return {'accepted': True, 'speak': True, 'commentary_text': line,

@@ -3,6 +3,7 @@ import logging
 import time
 
 from activity_context import clean, sprint_context
+from activity_protocol import Classification
 from commentary import CommentaryGate
 from live_audio import LiveAudio
 from gemini_live import DEFAULTS, live_transport
@@ -25,7 +26,8 @@ class LiveFocus:
         self.session = LiveSession({**DEFAULTS, **config}, self.output, self.audio.cancel,
                                    transport_factory or (lambda: live_transport(config, profiler=profiler)),
                                    observation_current=self.current, profiler=profiler,
-                                   refresh_visual=self.refresh_visual, latest_visual=self.latest_visual)
+                                   refresh_visual=self.refresh_visual, latest_visual=self.latest_visual,
+                                   authorize_commentary=self.authorize_commentary)
         self.gate = CommentaryGate(config, number(config, 'focus_cooldown_seconds', 45, 15, 300))
         self.allow_images = config.get('activity_send_remote_images') is True
         self.focus_audio = config.get('focus_audio', True)
@@ -78,6 +80,23 @@ class LiveFocus:
         return (self.sound_enabled() and self.focus_audio and self.audio.volume > 0
                 and self.notifier.mode in ('alarm_live', 'live')
                 and not (self.owner.intervention and self.owner.intervention.silenced))
+
+    def authorize_commentary(self, stamp, result, kind, requested):
+        if not self.current(stamp) or not self.sound_allowed():
+            return False
+        now = time.monotonic()
+        decision = self.owner.decision
+        correction = decision.corrected
+        if correction and correction[0] == self.owner.signature and now < correction[1]:
+            return False
+        confirmed = (decision.confirmations >= 1 and decision.first_off is not None
+                     and now - decision.first_off >= decision.confirmation
+                     and result.classification is Classification.OFF_TASK and result.relevance <= .40)
+        return self.gate.allows(kind, result, now, active=True, current=True,
+                                enabled=ALARMS[kind] not in self.notifier.disabled,
+                                busy=self.audio.busy or self.notifier.player.busy,
+                                confirmed=confirmed, min_confidence=decision.min_confidence,
+                                requested=requested, returned=self.session.label is Classification.OFF_TASK)
 
     def sample(self, now, phase, key, facts, frame):
         session = self.session

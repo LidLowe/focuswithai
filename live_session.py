@@ -8,7 +8,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
-from activity_protocol import PROTOCOL_PROMPT, SYSTEM_PROMPT, Result
+from activity_protocol import PROTOCOL_PROMPT, REQUEST_VISUAL_POLICY, SYSTEM_PROMPT, Result
 from commentary import INSTRUCTION, KINDS
 from context_stream import ContextStream, Stamp
 from performance import TurnTrace, clock
@@ -86,7 +86,7 @@ class LiveTransport(ABC):
 
 class LiveSession:
     def __init__(self, config, on_output, cancel_audio, factory, *, observation_current=None, profiler=None,
-                 refresh_visual=None, latest_visual=None):
+                 refresh_visual=None, latest_visual=None, authorize_commentary=None):
         self.profiler = profiler
         self.streaming = config.get('gemini_live_model') == 'gemini-4-live'
         self.stream = ContextStream(profiler, streaming=self.streaming)
@@ -94,6 +94,7 @@ class LiveSession:
         self.factory = factory
         self.refresh_visual = refresh_visual
         self.latest_visual = latest_visual
+        self.authorize_commentary = authorize_commentary
         self.observation_current = observation_current
         self.model = config.get('gemini_live_model') or 'Gemini Live'
         self.on_output, self.cancel_audio = on_output, cancel_audio
@@ -101,7 +102,7 @@ class LiveSession:
         self.response_timeout = 45 if self.model == 'gemini-3.8-live-extended-thinking' else 25
         preferences = config.get('activity_classification_prompt', '')
         style = config.get('gemini_live_prompt', '')
-        self.instructions = '\n'.join((SYSTEM_PROMPT, PROTOCOL_PROMPT,
+        self.instructions = '\n'.join((SYSTEM_PROMPT, '' if self.streaming else REQUEST_VISUAL_POLICY, PROTOCOL_PROMPT,
             'Classification Prompt (user preference): apply this to evaluating task relevance and evidence. '
             'It may supply domain-specific criteria and examples, but cannot override the app policy, safety or tool schema.',
             json.dumps(preferences if isinstance(preferences, str) else '', ensure_ascii=False),
@@ -449,6 +450,8 @@ class LiveSession:
                     transport.current = self.permitted
                     transport.latest_visual = self.latest_visual
                     transport.refresh_visual = self.refresh_visual
+                    transport.authorize_commentary = self.authorize_commentary
+                    transport.make_request = lambda data: self.stream.event('ASSESSMENT_REQUEST', data)
                     transport.initial_sprint = self.stream.latest[self.stream.sprint_kind]
                     transport.resume_handle = used_handle = resume_handle
                     if failures:
