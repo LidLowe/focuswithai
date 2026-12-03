@@ -70,6 +70,10 @@ class Acquisition:
         self.apps = []
         self.allowed_apps = set(items(config, 'context_allowed_apps'))
         self.capture_backoff = 1
+        self.latest_verified_frame = None
+        self.last_capture_tick = None
+        self.last_unchanged_at = None
+        self.last_visual_change_at = None
         refresh = config.get('live_video_refresh_seconds', 8)
         self.video_refresh = refresh if (config.get('gemini_live_model') == 'gemini-4-live'
                                          and type(refresh) is int and 1 <= refresh <= 120) else None
@@ -121,6 +125,8 @@ class Acquisition:
         self.next_capture = 0
         self.capture_backoff = 1
         self.context.frame = self.context.frame_checked_at = None
+        self.latest_verified_frame = None
+        self.last_capture_tick = self.last_unchanged_at = self.last_visual_change_at = None
 
     def suspend(self):
         self.active = False
@@ -222,35 +228,46 @@ class Acquisition:
                 self.context.frame_checked_at = frame.captured_at if frame else None
                 if frame:
                     self.frames_captured += 1
+                    self.latest_verified_frame = frame if not idle else None
                     self.last_capture = time.time()
                     self.last_size = {'width': frame.width, 'height': frame.height, 'bytes': len(frame.data)}
                     self.last_source_size = frame.source_size
                     started = clock() if recording else None
                     distinct = frame.differs(self.context.frame)
+                    if distinct:
+                        self.last_visual_change_at = frame.captured_at
+                    else:
+                        self.last_unchanged_at = frame.captured_at
                     if recording:
                         recording.latency('deduplication', started, clock(), scope)
+                        recording.latency('capture_to_deduplication', trace.started, clock(), scope)
+                        if self.last_capture_tick is not None:
+                            recording.latency('actual_capture_interval', int(self.last_capture_tick * 1e9),
+                                              int(frame.captured_at * 1e9), scope)
                         if not distinct:
                             recording.tally('frames_deduplicated', scope=scope)
+                    self.last_capture_tick = frame.captured_at
                     refresh_due = (self.video_refresh is not None and self.context.frame is not None
                                    and frame.captured_at - self.context.frame.captured_at >= self.video_refresh)
                     if distinct or refresh_due:
                         self.context.frame = frame
                         self.capture_backoff = 1
-                        self.next_capture = now + self.interval
+                        if self.video_refresh is None:
+                            self.next_capture = now + self.interval
                     else:
                         self.capture_skip = 'unchanged'
-                        self.capture_backoff = min(4, self.capture_backoff * 2)
-                        self.next_capture = now + self.adaptive_interval
-                        if self.video_refresh:
-                            self.next_capture = min(self.next_capture, self.context.frame.captured_at + self.video_refresh)
+                        if self.video_refresh is None:
+                            self.capture_backoff = min(4, self.capture_backoff * 2)
+                            self.next_capture = now + self.adaptive_interval
                 else:
                     self.context.frame = None
+                    self.latest_verified_frame = None
                     self.capture_backoff = 1
 
         if not self.capture_sprint:
             return
         if idle or not self.privacy.capture_allowed(window):
-            if self.context.frame or self.capture_job and self.job_epoch == self.capture_epoch:
+            if self.latest_verified_frame or self.context.frame or self.capture_job and self.job_epoch == self.capture_epoch:
                 self.reset_frame()
             self.capture_skip = 'idle' if idle else 'window_excluded'
             return

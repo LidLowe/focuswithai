@@ -126,6 +126,28 @@ class AcquisitionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(source.status()['adaptive_interval'], 4)
         source.suspend()
 
+    async def test_streaming_deduplicates_without_slowing_local_capture(self):
+        window = Foreground(4, 5, 'Circuit exercise', r'C:\Fixture\editor.exe')
+        windows = Mock()
+        windows.user_apps.return_value = []
+        now = time.monotonic()
+        original = Frame(b'jpeg', bytes(100), 80, 80, now - 3)
+        checked = Frame(b'jpeg', bytes(100), 80, 80, now)
+        windows.capture_window.return_value = checked, None
+        source = Acquisition({'gemini_live_model': 'gemini-4-live', 'capture_interval': 1}, windows)
+        source.start_capture('sprint')
+        source.context.sample(now, window)
+        source.context.frame = original
+        source.sample(now, window)
+        await source.capture_job
+        source.sample(now + .1, window)
+        self.assertIs(source.context.frame, original)
+        self.assertIs(source.latest_verified_frame, checked)
+        self.assertEqual(source.next_capture, now + 1)
+        self.assertEqual(source.status()['adaptive_interval'], 1)
+        source.stop_capture()
+        self.assertIsNone(source.latest_verified_frame)
+
 
 class ContextSettingsTests(unittest.IsolatedAsyncioTestCase):
     async def test_save_rejects_invalid_context_settings_and_new_runtime_reads_valid_settings(self):
