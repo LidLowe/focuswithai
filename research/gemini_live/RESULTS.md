@@ -55,8 +55,8 @@ reconnection schedule. All 30 episodes remain in each of those recordings.
 In a second overlapping batch, 23 setup attempts failed with a `1011` reason
 classified as capacity or limits. Two arms never reached `setupComplete`.
 `b-silent` completed 30/30 scenes in that batch; `b-default-voice` eventually
-connected and correctly assessed 29/30. The close code alone cannot identify
-which quota or capacity constraint applied. These batches are stress evidence
+connected and correctly assessed 29/30. The close code leaves the specific
+quota or capacity constraint unknown. These batches are stress evidence
 with an uncontrolled project load. The serial replays use a 75-second
 cooldown, with one socket during the quota measurements.
 
@@ -85,11 +85,82 @@ counts cannot be directly attributed to TPM from these records.
 The old `b-silent` full trial reached a local prompt proxy of 76,799 and still
 completed all 30 scenes without reconnecting. The proxy measures the sum of
 the last effective prompt reported per locally observed turn over 60 seconds.
-It includes reused context and is timed at usage-message arrival. It neither
-observes other clients nor reveals how many tokens the project quota debited
-at a given instant. `quota-windows.csv` keeps the proxy separate from the
-operator's chart. Google specifies that the TPM dimension uses input tokens
+It includes reused context and is timed at usage-message arrival. The project
+chart also includes any other clients and uses Google's accounting.
+`quota-windows.csv` keeps the proxy separate from the operator's chart.
+Google specifies that the TPM dimension uses input tokens
 and is shared by the project. [Gemini 4 Live quota documentation](https://aistudio.google.com/docs/rate-limits#gemini-4-live)
+
+### Serial ten-minute control
+
+An isolated `b-silent` trial ran from 18:49:40 to 18:59:40 local time with
+one active socket at a time. It correctly covered 27/30 scenes and 31/31 received
+assessments, with scene-to-correct P50 2.29 s, P95 6.14 s and P99 9.30 s. The
+P95 local send-to-assessment was 3.53 s. The longest gap between accepted
+assessments was 48.16 s. Each of the three missing scenes sent its 20 frames
+and elicited zero tool calls. Their preceding 60-second prompt proxies were
+30,575, 42,569 and 29,246; no contemporaneous quota error, transport loss or
+watchdog event was observed. The proxy occasionally reached 78,764 elsewhere.
+Both a large proxy and isolated missing assessments occurred without a
+reported quota rejection. The unrequested PCM count was zero.
+
+At 488.36 seconds Gemini emitted `GoAway` with `timeLeft: 300s`. The lab
+closed the connection immediately and received the same advisory on its
+first two replacement connections. All three reconnects were initiated by
+the lab in response to notifications. There was no remote close or failed
+handshake. These notifications arrived well after the three missing scenes.
+[Documented GoAway behavior](https://aistudio.google.com/docs/live-api/session-management#goaway-message)
+
+### Direct quota error with one socket
+
+At 19:01:20.72 local time, after a 75-second cooldown and with one laboratory
+socket, Gemini closed the synthetic `45000`-word prefill with WebSocket `1011`
+and the reason `You exceeded your current quota, please check your plan and
+billing details.` The rejection came approximately 0.43 s after local send
+completion, before any usage snapshot. The reason confirms quota enforcement
+for this call. The numeric debit and quota dimension remain unknown.
+The paired video workload was skipped for that rejected condition.
+
+### Identical workloads after cooldown and after prefill
+
+Two randomized pairs used the same six synthetic visual scenes, one-second
+frame cadence, model, tool behavior, and 75-second cooldown. The separate
+prefill socket closed before the video workload opened. Both successful
+prefills reported 35,139 input tokens. Only the prefill condition changed.
+
+| Pair | Condition | 60-second input proxy peak | Scenes assessed / correct | Scene-to-correct P50 / P95 | Quota closes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Cooled | 16,782 | 6/6 | 2.34 / 3.76 s | 0 |
+| 1 | Prefilled | 47,541 | 6/5 | 2.02 / 5.26 s | 0 |
+| 2 | Cooled | 17,031 | 6/6 | 2.62 / 5.78 s | 0 |
+| 2 | Prefilled | 43,091 | 4/3 | 1.55 / 2.94 s | 1 |
+
+At 19:13:55.75 local time, 49.14 seconds into the second prefilled workload,
+Gemini returned `1011` with the same explicit quota message. It had already
+assessed four scenes. The quota cooldown ran through the remaining duration,
+and the final two scenes received no result. The rate limit thus reproduced
+coverage loss with serial requests and fully defined synthetic context. At
+the disconnect the local proxy was 43,091, which emphasizes that the proxy
+tracks a different quantity from the project's enforced limit. The session
+reported no HTTP 429 and no structured `RESOURCE_EXHAUSTED`; the evidence
+comes from the WebSocket reason. The shorter percentiles in the failed arm
+come from only three successful scenes. The paired measurements are too few
+to establish an effect on P95 or model stalls.
+
+### What the metrics can establish
+
+- Coverage counts all scheduled scenes. Accuracy uses accepted assessments.
+  An empty scene with successfully sent frames captures missing proactive
+  classification, which is a different event from an active turn hitting the
+  watchdog. Response percentiles include observed successful samples only.
+- Local send-to-assessment starts when aiohttp returns from sending. It
+  includes network, buffering, provider-side scheduling and processing, and
+  delivery back to the client. The protocol exposes a composite duration.
+- `RESOURCE_EXHAUSTED`, HTTP 429 and structured `QuotaFailure` are rate-limit
+  evidence. The exact TPM dimension still needs the provider's reason or
+  project telemetry. Backoff follows an explicit provider hint when available.
+  The older category `capacity_or_limit` grouped generic overload and quota
+  phrases, so it does not retroactively imply `RESOURCE_EXHAUSTED`.
 
 ## Protocol hypotheses under the observed load
 
@@ -108,3 +179,19 @@ explicit attribution of asynchronous audio to the authorized comment.
 Keep strict observation identity and the separation of terminal and audio
 authorization. A single-socket `NON_BLOCKING` + `SILENT` observer merits
 further comparison; these results do not justify deploying dual sessions.
+
+The real short probes accepted the tested `MINIMAL` setups, including
+blocking, asynchronous default, `SILENT`, `WHEN_IDLE`, visual proactivity,
+compression and a live resumption handle. Higher thinking levels and
+alternative scheduling combinations were outside this investigation. The
+uncompressed visual arm stopped before the documented duration limit. CSV
+and JSON exports keep preliminary, overlapping-pressure, resource and serial
+cohorts separate by profile, seed and concurrency.
+
+The serial quota controls and the isolated ten-minute `b-silent` trial are
+complete. The sustained protocol comparison across A–G remains partial.
+The earlier overlapping attempts establish failure timing and coverage under
+project pressure; matched serial repetitions are required to rank their
+long-run latency and accuracy. All seven laboratory unit tests passed.
+The existing application suite passed 105 tests and skipped five opt-in or
+optional tests. The live samples above came from the standalone lab.

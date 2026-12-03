@@ -79,7 +79,7 @@ event is observable independently of marker recognition in the transcript.
 cooldown in both arms. In the prefilled arm, one synthetic text turn precedes
 the measured workload on a separate socket; that socket is closed before the
 workload opens. Only the estimated preceding project load changes. The first
-three scenes start while the prefill may still contribute to the 60-second
+five scenes start while the prefill may still contribute to the 60-second
 window. The prefill uses a bounded number of synthetic words and the service
 reports the actual effective prompt size. A quota-specific error in the
 prefill aborts that arm and the next arm still waits for a cooldown.
@@ -90,11 +90,10 @@ per locally observed turn whose usage arrived during the preceding 60 seconds.
 Earlier history can appear again in later prompt sizes, missing usage is
 unobserved, and arrival of metadata can lag quota accounting. The prefill is
 visible separately and expires from the combined estimate after 60 seconds.
-Compare these estimates with timed project telemetry from AI Studio. A summary
-peak without a timestamp does not identify the minute of a failure. The lab
-records a sanitized WebSocket reason, HTTP status and error body when reported,
+Use the time-series chart in AI Studio to align measured peaks with failures.
+The lab records a sanitized WebSocket reason, HTTP status and error body when reported,
 `RESOURCE_EXHAUSTED`, `QuotaFailure`, and available retry hints. A generic 1011
-or a reference to service capacity does not identify a quota dimension.
+or a reference to service capacity leaves the quota dimension unknown.
 [Project rate limits](https://aistudio.google.com/docs/rate-limits#gemini-4-live)
 
 ## Read the exports

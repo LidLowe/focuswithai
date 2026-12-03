@@ -48,8 +48,9 @@ async def run(args):
     args.output.mkdir(parents=True, exist_ok=True)
     key = credential(args.windows_credential)
     images = await asyncio.to_thread(fixtures)
+    arms = (args.arm,) if args.arm else ('cooled', 'prefilled')
     order = [(pair, arm) for pair in range(1, args.pairs+1)
-             for arm in ('cooled', 'prefilled') if not (args.output / f'{arm}-{pair}.json').exists()]
+             for arm in arms if not (args.output / f'{arm}-{pair}.json').exists()]
     random.Random(args.seed).shuffle(order)
     save(args.output, f'plan-{args.seed}', {'order': order, 'cooldown_seconds': args.cooldown,
                                            'prefill_words': args.prefill_words, 'parallel_jobs': 1})
@@ -87,6 +88,7 @@ async def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pairs', type=int, choices=range(1, 4), default=1)
+    parser.add_argument('--arm', choices=('cooled', 'prefilled'), help='Repeat one arm against an existing control')
     parser.add_argument('--cooldown', type=int, choices=range(65, 301), metavar='65–300', default=75)
     parser.add_argument('--prefill-words', type=int, choices=range(10_000, 45_001), metavar='10000–45000', default=42_000)
     parser.add_argument('--seed', type=int, default=1713)

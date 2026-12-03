@@ -67,13 +67,14 @@ def quota_summary(raw, kinds, first, valid_episodes, quota_tpm):
                          'correct_matched_scenes': sum(e in first for e in matched),
                          'missing_matched_scenes': sum(e not in valid_episodes for e in matched),
                          'matched_scene_to_correct_s': percentiles(first[e] for e in matched if e in first)}
-    first_three = {row['episode'] for row in kinds['scene'] if row['episode'] < 3}
+    first_five = {row['episode'] for row in kinds['scene'] if row['episode'] < 5}
     return {'project_quota_tpm_reference': quota_tpm, 'quota_tpm_is_measured': False,
             'arm': raw.get('quota_arm'), 'prefill': raw.get('prefill'),
             'proxy_peak_60s': max((r['input_proxy_60s'] for r in samples if r['kind'] == 'usage'), default=None),
             'combined_proxy_peak_60s': max((r['combined_input_proxy_60s'] for r in samples if r['kind'] in ('usage', 'scene')), default=None),
-            'first_three_scenes': {'correct': sum(e in first for e in first_three), 'missing': sum(e not in valid_episodes for e in first_three),
-                                   'latency_s': percentiles(first[e] for e in first_three if e in first)},
+            'first_five_scenes': {'correct': sum(e in first for e in first_five),
+                                  'missing': sum(e not in valid_episodes for e in first_five),
+                                  'latency_s': percentiles(first[e] for e in first_five if e in first)},
             'samples': sum(row['kind'] == 'usage' for row in samples), 'matched_scenes_by_proxy_band': by_band,
             'diagnostics': {k: sum(r.get('reason_category') == 'rate_or_quota' for r in kinds[k]) for k in ERROR_KINDS}}
 
@@ -326,7 +327,7 @@ def write_reports(inputs, output, quota_tpm=65_000):
                   'interaction_status','interrupted','local_idle','stall','recovery','close','socket_end','setup_complete','pcm',
                   'voice_requested','voice_authorized','voice_transcript_match','context_update','usage',*ERROR_KINDS}
     quota_windows = []
-    for trial in trials:
+    for trial, summary in zip(trials, summaries):
         events = trial['events']
         started = datetime.fromisoformat(trial['started_utc'])
         for sample in quota_window_samples(trial):
@@ -342,6 +343,8 @@ def write_reports(inputs, output, quota_tpm=65_000):
                       generation(r) in silent_acks and silent_acks[generation(r)] <= wire_time(r)][:2]
         incidents += [(r, r['reason']) for r in events if r['kind']=='assessment' and r['reason'] in ('repeated_ref','expired_ref','repeated_call_id')][:4]
         incidents += [(r, 'voice_after_terminal') for r in events if r['kind']=='voice_transcript_match' and r['crossed_terminal']][:4]
+        missing = set(summary['quality']['missing_episodes'])
+        incidents += [(r, 'missing_scene') for r in events if r['kind']=='scene' and r['episode'] in missing][:3]
         if trial['profile'] == 'single-request':
             terminal_events = [r for r in events if r['kind']=='local_idle']
             pcm_after = next((r for r in events if r['kind']=='pcm' and terminal_events and
@@ -349,10 +352,12 @@ def write_reports(inputs, output, quota_tpm=65_000):
             if pcm_after:
                 incidents.append((pcm_after, 'pcm_after_terminal_without_new_input'))
         for incident, reason in incidents[:12]:
+            before = incident['ns'] - 9*SECOND
+            after = incident['ns'] + (trial['effective']['scene_seconds'] if reason == 'missing_scene' else 7)*SECOND
             timelines.append({'case': trial['case'], 'profile': trial['profile'], 'repetition':trial['repetition'], 'seed': trial.get('seed'),
-                              'incident':reason,'anchor_ns':incident['ns'],
+                              'incident':reason,'anchor_ns':incident['ns'], 'episode': incident.get('episode'),
                               'events':[r for r in events if r['kind'] in categories and
-                                        incident['ns']-9*SECOND <= r['ns'] <= incident['ns']+7*SECOND]})
+                                        before <= r['ns'] < after]})
     (output/'failure-timelines.json').write_text(json.dumps(timelines, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     if quota_windows:
         with (output/'quota-windows.csv').open('w', encoding='utf-8', newline='') as stream:

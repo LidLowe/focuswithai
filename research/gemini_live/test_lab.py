@@ -1,6 +1,6 @@
 import unittest
 
-from metrics import SECOND, percentiles, summarize
+from metrics import SECOND, percentiles, quota_window_samples, summarize
 from protocol import case_config, setup, terminal
 from quota import provider_diagnostics, reason_category, rolling_prompt_proxy, safe_message
 
@@ -60,6 +60,16 @@ class MetricsTests(unittest.TestCase):
         rows = rolling_prompt_proxy(events)
         self.assertEqual([row['input_proxy_60s'] for row in rows], [1_100, 3_100, 2_000, 0])
         self.assertEqual([row['usage_samples_60s'] for row in rows], [1, 2, 1, 0])
+
+    def test_prefill_expires_independently_of_the_measured_workload(self):
+        raw = {'prefill': {'reported_input_tokens': 42_000, 'relative_to_workload_ns': -2*SECOND},
+               'events': [{'kind': 'scene', 'ns': 0, 'episode': 0},
+                          {'kind': 'usage', 'ns': SECOND, 'generation': 0,
+                           'fields': {'promptTokenCount': 2_000}},
+                          {'kind': 'stall', 'ns': 58*SECOND}]}
+        rows = list(quota_window_samples(raw))
+        self.assertEqual([row['combined_input_proxy_60s'] for row in rows], [42_000, 44_000, 2_000])
+        self.assertEqual([row['input_proxy_60s'] for row in rows], [0, 2_000, 2_000])
 
     def test_quota_diagnostics_redact_details_and_preserve_signal(self):
         diagnostic = provider_diagnostics({'status': 'RESOURCE_EXHAUSTED', 'code': 429,
