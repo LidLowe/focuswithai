@@ -2,6 +2,7 @@ import unittest
 
 from metrics import SECOND, percentiles, summarize
 from protocol import case_config, setup, terminal
+from quota import provider_diagnostics, reason_category, rolling_prompt_proxy, safe_message
 
 
 class ProtocolTests(unittest.TestCase):
@@ -47,6 +48,33 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(result['pcm']['authorized_seconds'], 1)
         self.assertEqual(result['pcm']['unrequested_seconds'], .5)
         self.assertIsNone(percentiles([])['p95'])
+
+    def test_quota_windows_use_one_usage_snapshot_per_turn(self):
+        def usage(at, socket, turn, prompt):
+            return {'kind': 'usage', 'ns': at*SECOND, 'socket': socket, 'generation': turn,
+                    'fields': {'promptTokenCount': prompt}}
+
+        events = [usage(0, 'observer-1', 0, 1_000), usage(1, 'observer-1', 0, 1_100),
+                  usage(59, 'observer-1', 1, 2_000), {'kind': 'stall', 'ns': 61*SECOND},
+                  {'kind': 'close', 'ns': 120*SECOND}]
+        rows = rolling_prompt_proxy(events)
+        self.assertEqual([row['input_proxy_60s'] for row in rows], [1_100, 3_100, 2_000, 0])
+        self.assertEqual([row['usage_samples_60s'] for row in rows], [1, 2, 1, 0])
+
+    def test_quota_diagnostics_redact_details_and_preserve_signal(self):
+        diagnostic = provider_diagnostics({'status': 'RESOURCE_EXHAUSTED', 'code': 429,
+            'message': 'Quota exceeded for projects/private-name using private-secret. Retry later.',
+            'details': [{'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'subject':'private-name'}]},
+                        {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '65.5s'}]}, 'private-secret')
+        self.assertTrue(diagnostic['quota_failure_detail'])
+        self.assertEqual(diagnostic['reason_category'], 'rate_or_quota')
+        self.assertEqual(diagnostic['retry_delay'], '65.5s')
+        self.assertNotIn('private', str(diagnostic))
+        self.assertEqual(reason_category('Too much load or your request has exceeded service limits'),
+                         'capacity_or_unspecified_limit')
+        self.assertIsNone(reason_category('', code=1011))
+        self.assertEqual(reason_category(None, code=429), 'rate_or_quota')
+        self.assertEqual(safe_message('See https://example.test/?key=secret'), 'See [redacted]')
 
 
 if __name__ == '__main__':

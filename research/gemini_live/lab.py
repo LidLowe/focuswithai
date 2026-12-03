@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import base64
 from collections import Counter
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 import os
@@ -19,10 +20,40 @@ from fixtures import HEIGHT, QUALITY, SCENES, WIDTH, blob, fixtures, tag
 from protocol import (ASSESSMENT, ENDPOINT, HERE, LABELS, MATRIX, TOOL, VOICE_MARKERS, case_config,
                       client_text, instruction, preamble, setup, spoken_label, terminal,
                       transcript_words, usage_metadata)
+from quota import provider_diagnostics, reason_category, safe_message
+
+
+CONNECTING_SOCKET = ContextVar('connecting_socket', default=None)
 
 
 class Reopen(Exception):
     """End a socket without pretending its generation completed."""
+
+
+async def record_http_failure(_session, _context, params):
+    socket = CONNECTING_SOCKET.get()
+    response = params.response
+    if socket is None or response.status < 400:
+        return
+    body = {}
+    try:
+        raw = await asyncio.wait_for(response.content.read(8192), 1)
+        body = json.loads(raw)
+    except (TimeoutError, ValueError, OSError, aiohttp.ClientError):
+        pass
+    error = body.get('error') if isinstance(body, dict) else None
+    diagnostic = provider_diagnostics(error, socket.trial.key, response.status)
+    if not diagnostic['reason_message']:
+        diagnostic['reason_message'] = safe_message(response.reason, socket.trial.key)
+    socket.event('http_error', http_status=response.status,
+                 retry_after=safe_message(response.headers.get('Retry-After'), socket.trial.key), **diagnostic)
+    socket.note_rate_limit(diagnostic, response.headers.get('Retry-After'))
+
+
+def client_session():
+    trace = aiohttp.TraceConfig()
+    trace.on_request_end.append(record_http_failure)
+    return aiohttp.ClientSession(trust_env=False, trace_configs=[trace])
 
 
 class Trial:
@@ -229,6 +260,7 @@ class Socket:
         self.voice_grants = []
         self.transcript = ''
         self.received_ns = None
+        self.quota_retry_seconds = 0
 
     def event(self, kind, **values):
         return self.trial.event(kind, socket=self.id, generation=self.turn, **values)
@@ -404,13 +436,15 @@ class Socket:
                 continue
             if msg.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                 code = msg.data if msg.type == aiohttp.WSMsgType.CLOSE else self.ws.close_code
-                self.event('close', code=code if isinstance(code, int) else None)
+                self.record_close('close', code, msg.extra)
                 raise Reopen()
             received = self.event('receive', bytes=len(msg.data.encode('utf-8') if isinstance(msg.data, str) else msg.data))
             self.received_ns = received['ns']
             payload = json.loads(msg.data)
             if 'error' in payload:
-                self.provider_event('provider_error', status=payload['error'].get('status'))
+                diagnostic = provider_diagnostics(payload['error'], self.trial.key)
+                self.provider_event('provider_error', **diagnostic)
+                self.note_rate_limit(diagnostic)
                 raise Reopen()
             if 'toolCall' in payload:
                 await self.tool_response(payload['toolCall'])
@@ -430,9 +464,21 @@ class Socket:
                 self.provider_event('go_away', time_left=payload['goAway'].get('timeLeft'))
                 raise Reopen()
 
+    def record_close(self, event, code, reason):
+        category = reason_category(reason)
+        self.event(event, code=code if isinstance(code, int) else None, reason_category=category,
+                   reason_message=safe_message(reason, self.trial.key))
+        self.note_rate_limit({'reason_category': category})
+
+    def note_rate_limit(self, diagnostic, retry_after=None):
+        if diagnostic['reason_category'] == 'rate_or_quota':
+            retry_delay = diagnostic.get('retry_delay') or '0s'
+            header_seconds = int(retry_after) if retry_after and retry_after.isascii() and retry_after.isdecimal() and len(retry_after) < 10 else 0
+            self.quota_retry_seconds = max(65, float(retry_delay[:-1]), header_seconds)
+
     async def connect_loop(self):
         failures = 0
-        while self.trial.elapsed() < self.trial.seconds and failures < 3:
+        while self.trial.elapsed() < self.trial.seconds and failures < 6:
             self.number += 1
             self.id = f'{self.role}-{self.number}'
             self.turn = 0
@@ -444,6 +490,7 @@ class Socket:
                 exported['sessionResumption'] = {'handle_present': resume_used}
             self.trial.setups.append({'socket': self.id, 'options': exported})
             self.event('connect_start', role=self.role, handle_present=bool(self.handle))
+            context = CONNECTING_SOCKET.set(self)
             try:
                 async with self.trial.client.ws_connect(ENDPOINT, headers={'x-goog-api-key': self.trial.key},
                                                        max_msg_size=4*1024*1024, heartbeat=30) as ws:
@@ -452,12 +499,15 @@ class Socket:
                     await self.write({'setup': options}, 'setup_sent')
                     message = await ws.receive(timeout=9)
                     if message.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
-                        self.event('setup_failed', code=ws.close_code)
+                        code = message.data if message.type == aiohttp.WSMsgType.CLOSE else ws.close_code
+                        self.record_close('setup_failed', code, message.extra)
                         raise Reopen()
                     self.event('receive', bytes=len(message.data.encode('utf-8') if isinstance(message.data, str) else message.data))
                     body = json.loads(message.data)
                     if 'setupComplete' not in body:
-                        self.event('setup_failed', status=body.get('error', {}).get('status'))
+                        diagnostic = provider_diagnostics(body.get('error'), self.trial.key)
+                        self.event('setup_failed', **diagnostic)
+                        self.note_rate_limit(diagnostic)
                         raise Reopen()
                     self.ready = True
                     failures = 0
@@ -470,16 +520,22 @@ class Socket:
                         self.handle = None
                         self.event('resume_failed')
                 if not isinstance(exc, Reopen):
-                    self.event('connection_error', category=type(exc).__name__)
+                    status = getattr(exc, 'status', None)
+                    self.event('connection_error', category=type(exc).__name__, http_status=status if type(status) is int else None)
             finally:
-                self.event('socket_end', local_active=self.busy)
+                CONNECTING_SOCKET.reset(context)
+                self.event('socket_end', local_active=self.busy, close_code=self.ws.close_code if self.ws else None)
                 self.ws = None
                 self.ready = self.busy = self.awaiting_terminal = False
                 self.busy_since = self.request_ref = self.voice_for_tool = None
                 self.force_close = None
                 self.voice_grants.clear()
                 self.transcript = ''
-            await asyncio.sleep(.3 if not failures else min(3, failures))
+            retry = self.quota_retry_seconds or (.3 if not failures else min(30, 2 ** (failures-1)))
+            if self.quota_retry_seconds:
+                self.event('recovery', reason='quota_cooldown', retry_delay_s=retry)
+                self.quota_retry_seconds = 0
+            await asyncio.sleep(min(retry, max(0, self.trial.seconds-self.trial.elapsed())))
 
 
 def working_set():
@@ -518,34 +574,30 @@ async def run_matrix(args):
         MATRIX['profiles'][args.profile]['important_repetitions'] if name in MATRIX['important'] else 1))]
     random.Random(args.seed).shuffle(selected)
     plan = [(name, index) for name, index in selected if not (args.output / f'{name}-{index}.json').exists()]
-    (args.output / f'plan-{args.seed}.json').write_text(json.dumps({'seed': args.seed, 'jobs': args.jobs,
-        'profile': args.profile, 'order': selected}, indent=2), encoding='utf-8')
+    (args.output / f'plan-{args.seed}.json').write_text(json.dumps({'seed': args.seed, 'jobs': 1,
+        'cooldown_seconds': args.cooldown, 'profile': args.profile, 'order': selected}, indent=2), encoding='utf-8')
     images = await asyncio.to_thread(fixtures)
-    queue = asyncio.Queue()
-    for item in plan:
-        queue.put_nowait(item)
-    async with aiohttp.ClientSession(trust_env=False) as client:
-        async def worker():
-            while not queue.empty():
-                name, index = queue.get_nowait()
-                print('start', name, index, flush=True)
-                raw = await Trial(name, case_config(name, args.profile), client, key, images).run()
-                raw.update(repetition=index, seed=args.seed, profile=args.profile, parallel_jobs=args.jobs,
-                           environment={'platform': platform.platform(), 'python': platform.python_version(),
-                                        'aiohttp': aiohttp.__version__, 'pillow': PIL.__version__})
-                path = args.output / f'{name}-{index}.json'
-                temporary = path.with_suffix('.tmp')
-                await asyncio.to_thread(temporary.write_text, json.dumps(raw, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
-                temporary.replace(path)
-                print('saved', name, index, len(raw['events']), flush=True)
-        await asyncio.gather(*(worker() for _ in range(args.jobs)))
+    async with client_session() as client:
+        for name, index in plan:
+            print('cooldown', args.cooldown, 'before', name, index, flush=True)
+            await asyncio.sleep(args.cooldown)
+            print('start', name, index, flush=True)
+            raw = await Trial(name, case_config(name, args.profile), client, key, images).run()
+            raw.update(repetition=index, seed=args.seed, profile=args.profile, parallel_jobs=1, cooldown_seconds=args.cooldown,
+                       environment={'platform': platform.platform(), 'python': platform.python_version(),
+                                    'aiohttp': aiohttp.__version__, 'pillow': PIL.__version__})
+            path = args.output / f'{name}-{index}.json'
+            temporary = path.with_suffix('.tmp')
+            await asyncio.to_thread(temporary.write_text, json.dumps(raw, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+            temporary.replace(path)
+            print('saved', name, index, len(raw['events']), flush=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile', choices=MATRIX['profiles'], default='probe')
     parser.add_argument('--cases', nargs='+', choices=MATRIX['cases'])
-    parser.add_argument('--jobs', type=int, choices=range(1, 7), default=4)
+    parser.add_argument('--cooldown', type=int, choices=range(65, 301), metavar='65–300', default=75)
     parser.add_argument('--seed', type=int, default=901)
     parser.add_argument('--repetitions', type=int, choices=range(1, 8))
     parser.add_argument('--windows-credential')

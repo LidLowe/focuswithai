@@ -2,12 +2,15 @@
 import argparse
 from collections import Counter, defaultdict
 import csv
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from statistics import fmean
 
+from quota import WINDOW_NS, rolling_prompt_proxy
 
 SECOND = 1_000_000_000
+ERROR_KINDS = ('setup_failed', 'provider_error', 'close', 'connection_error', 'http_error', 'lab_exception', 'clock_gap')
 
 
 def percentiles(values):
@@ -34,7 +37,48 @@ def wire_time(row):
     return row.get('wire_ns', row['ns'])
 
 
-def summarize(raw):
+def quota_window_samples(raw):
+    prefill = raw.get('prefill')
+    for sample in rolling_prompt_proxy(raw['events']):
+        preceding = 0
+        if prefill and 0 <= sample['ns'] - prefill['relative_to_workload_ns'] < WINDOW_NS:
+            preceding = prefill['reported_input_tokens']
+        yield {**sample, 'prefill_input_proxy_60s': preceding,
+               'combined_input_proxy_60s': sample['input_proxy_60s'] + preceding}
+
+
+def quota_summary(raw, kinds, first, valid_episodes, quota_tpm):
+    samples = list(quota_window_samples(raw))
+    thresholds = (quota_tpm * .60, quota_tpm * .80)
+    windows = defaultdict(list)
+    for sample in samples:
+        if sample['kind'] != 'scene':
+            continue
+        count = sample['combined_input_proxy_60s']
+        band = 'low' if count < thresholds[0] else 'near' if thresholds[1] <= count < quota_tpm else None
+        if band:
+            windows[band].append(sample['episode'])
+    scene_types = {row['episode']: row['episode'] % 6 for row in kinds['scene']}
+    shared_types = {scene_types[e] for e in windows['low']} & {scene_types[e] for e in windows['near']}
+    by_band = {}
+    for band, episodes in windows.items():
+        matched = [episode for episode in episodes if scene_types[episode] in shared_types]
+        by_band[band] = {'scenes': len(episodes), 'matched_scenes': len(matched),
+                         'correct_matched_scenes': sum(e in first for e in matched),
+                         'missing_matched_scenes': sum(e not in valid_episodes for e in matched),
+                         'matched_scene_to_correct_s': percentiles(first[e] for e in matched if e in first)}
+    first_three = {row['episode'] for row in kinds['scene'] if row['episode'] < 3}
+    return {'project_quota_tpm_reference': quota_tpm, 'quota_tpm_is_measured': False,
+            'arm': raw.get('quota_arm'), 'prefill': raw.get('prefill'),
+            'proxy_peak_60s': max((r['input_proxy_60s'] for r in samples if r['kind'] == 'usage'), default=None),
+            'combined_proxy_peak_60s': max((r['combined_input_proxy_60s'] for r in samples if r['kind'] in ('usage', 'scene')), default=None),
+            'first_three_scenes': {'correct': sum(e in first for e in first_three), 'missing': sum(e not in valid_episodes for e in first_three),
+                                   'latency_s': percentiles(first[e] for e in first_three if e in first)},
+            'samples': sum(row['kind'] == 'usage' for row in samples), 'matched_scenes_by_proxy_band': by_band,
+            'diagnostics': {k: sum(r.get('reason_category') == 'rate_or_quota' for r in kinds[k]) for k in ERROR_KINDS}}
+
+
+def summarize(raw, quota_tpm=65_000):
     kinds = defaultdict(list)
     for row in raw['events']:
         kinds[row['kind']].append(row)
@@ -73,6 +117,7 @@ def summarize(raw):
         grants[row['socket']].append(row)
     voice_first, voice_intervals = {}, []
     pcm_totals = Counter()
+    unrequested_generations = set()
     for row in kinds['pcm']:
         match = voice_matches.get(generation(row))
         arrived = wire_time(row)
@@ -86,6 +131,7 @@ def summarize(raw):
             category = 'ambiguous'
         else:
             category = 'unrequested'
+            unrequested_generations.add(generation(row))
             if any(generation(ack) == generation(row) and ack['ns'] <= arrived for ack in kinds['tool_ack']):
                 pcm_totals['unrequested_after_ack_chunks'] += 1
         pcm_totals[category + '_chunks'] += 1
@@ -94,6 +140,13 @@ def summarize(raw):
     for match in voice_matches.values():
         end = terminals.get(generation(match), match)
         voice_intervals.append((match['authorization_ns'], end['ns']))
+    voice_intervals.sort()
+    merged_voice_intervals = []
+    for begin, end in voice_intervals:
+        if merged_voice_intervals and begin <= merged_voice_intervals[-1][1]:
+            merged_voice_intervals[-1] = (merged_voice_intervals[-1][0], max(end, merged_voice_intervals[-1][1]))
+        else:
+            merged_voice_intervals.append((begin, end))
     voice = {}
     for route in ('manual', 'proactive'):
         requested = [row for row in kinds['voice_requested'] if row['route'] == route]
@@ -163,8 +216,16 @@ def summarize(raw):
                                 else 'other:') + outcome] += 1
             by_update[('within_10s:' if row['ns']-last_update.get(socket, -100*SECOND) <= 10*SECOND else 'other:') + outcome] += 1
     first_protocol_pcm = [row for row in kinds['pcm'] if generation(row) not in last_ack]
+    turn_complete_wire = {(generation(row), row['wire_ns']) for row in kinds['turnComplete'] if 'wire_ns' in row}
+    terminal_by_audio = defaultdict(list)
+    for key, at in last_ack.items():
+        end = terminals.get(key)
+        if end and end.get('terminal_wire_ns', end['ns']) >= at:
+            label = 'unrequested_pcm_in_turn' if key in unrequested_generations else 'no_unrequested_pcm_in_turn'
+            terminal_by_audio[label].append(diff_seconds(end.get('terminal_wire_ns', end['ns']), at))
     return {
         'case': raw['case'], 'repetition': raw['repetition'], 'profile': raw['profile'], 'duration_s': raw['duration_s'],
+        'seed': raw.get('seed'), 'parallel_jobs': raw.get('parallel_jobs'),
         'settings': recording, 'continuous': duration-.1 <= raw['duration_s'] <= duration+3 and not kinds['clock_gap'] and not kinds['lab_exception'],
         'setup_observed': any(row['socket'].startswith('observer-') for row in kinds['setup_complete']),
         'quality': {'episodes': recording['episodes'], 'valid_episodes': len(valid_episodes),
@@ -193,9 +254,10 @@ def summarize(raw):
             'speaker_setup': percentiles(diff_seconds(r['ns'], starts[key]['ns']) for key,r in connected.items() if key.startswith('speaker-')),
         },
         'voice': voice, 'pcm': dict(pcm_totals),
+        'ack_to_terminal_by_pcm_s': {label: percentiles(times) for label,times in terminal_by_audio.items()},
         'protocol': {'calls': len(kinds['tool_call']), 'ack_after_same_turn_terminal': ack_after_terminal,
-                     'turn_complete_in_progress': sum(row['status'] == 'IN_PROGRESS' and generation(row) in
-                         {generation(r) for r in kinds['turnComplete']} for row in kinds['interaction_status']),
+                     'turn_complete_in_progress': sum(row['status'] == 'IN_PROGRESS' and
+                         (generation(row), row.get('wire_ns')) in turn_complete_wire for row in kinds['interaction_status']),
                      'cancelled_tools': len(kinds['tool_cancel']), 'stalls': len(kinds['stall']),
                      'new_sockets': len(starts), 'reconnects': sum(r['socket'].split('-')[-1] != '1' for r in kinds['connect_start']),
                      'planned_reconnects': sum(r['reason'] in ('fresh_scene','paired_reconnect') for r in kinds['recovery']),
@@ -207,6 +269,7 @@ def summarize(raw):
                      'completion_without_assessment': len(set(terminals) - {generation(row) for row in accepted}),
                      'voice_window_assessments': sum(any(a <= row['ns'] <= b for a,b in voice_intervals) for row in accepted),
                      'voice_window_video_frames': sum(any(a <= row['ns'] <= b for a,b in voice_intervals) for row in kinds['video']),
+                     'voice_window_seconds': sum(diff_seconds(b, a) for a,b in merged_voice_intervals),
                      'tool_repeated_ids': len(kinds['tool_call'])-len(first_calls),
                      'video_sent': len(kinds['video']), 'video_sent_during_busy': sum(row['busy'] for row in kinds['video']),
                      'video_suppressed': dict(Counter(row['reason'] for row in kinds['frame_suppressed'])),
@@ -222,28 +285,33 @@ def summarize(raw):
                     'outcome_by_socket_age': dict(by_age), 'outcome_near_prompt_reduction': dict(by_recent_reduction),
                     'outcome_near_context_update': dict(by_update),
                     'last_provider_snapshot': token_data[-1] if token_data else None},
+        'quota': quota_summary(raw, kinds, first, valid_episodes, quota_tpm),
         'local_process': {'shared_jobs': raw.get('parallel_jobs'), 'sample_count': len(kinds['process_sample']),
                           'peak_sampled_working_set_bytes': max((r['working_set_bytes'] for r in kinds['process_sample']), default=None),
                           'cpu_ns_through_last_sample': max((r['cpu_ns'] for r in kinds['process_sample']), default=None)},
-        'errors': {kind: kinds[kind] for kind in ('setup_failed','provider_error','close','connection_error','lab_exception','clock_gap') if kinds[kind]},
+        'errors': {kind: kinds[kind] for kind in ERROR_KINDS if kinds[kind]},
     }
 
 
-def write_reports(inputs, output):
+def write_reports(inputs, output, quota_tpm=65_000):
     trials = [json.loads(path.read_text(encoding='utf-8')) for directory in inputs for path in sorted(directory.glob('*.json'))
               if not path.name.startswith('plan-')]
-    summaries = [summarize(trial) for trial in trials]
+    summaries = [summarize(trial, quota_tpm) for trial in trials]
     output.mkdir(parents=True, exist_ok=True)
     (output/'summary.json').write_text(json.dumps(summaries, ensure_ascii=False, indent=2), encoding='utf-8')
     rows = []
     for row in summaries:
-        base = {key: row[key] for key in ('case','repetition','profile','duration_s','continuous','setup_observed')}
+        base = {key: row[key] for key in ('case','repetition','profile','seed','parallel_jobs','duration_s','continuous','setup_observed')}
         base.update({key: value for key, value in row['quality'].items() if isinstance(value,(int,float)) or value is None})
         for name, values in row['latency_s'].items():
             base.update({f'{name}_{key}': values[key] for key in ('p50','p95','p99','n')})
         base.update({key: row['protocol'][key] for key in ('stalls','reconnects','video_sent','tool_repeated_ids')})
         base.update({f'pcm_{key}': row['pcm'].get(key,0) for key in ('unrequested_chunks','unrequested_bytes','unrequested_seconds','ambiguous_chunks')})
         base.update({key: row['traffic'][key] for key in ('in_bytes','out_bytes')})
+        base['prompt_input_proxy_peak_60s'] = row['quota']['proxy_peak_60s']
+        base['quota_arm'] = row['quota']['arm']
+        base['prompt_input_combined_proxy_peak_60s'] = row['quota']['combined_proxy_peak_60s']
+        base['rate_or_quota_diagnostic_events'] = sum(row['quota']['diagnostics'].values())
         for mode, info in row['voice'].items():
             base.update({f'{mode}_{key}': info[key] for key in ('requested','verified_pcm','crossed_terminal',
                                                               'pcm_observed_near_grant','first_pcm_after_terminal')})
@@ -256,10 +324,18 @@ def write_reports(inputs, output):
     timelines = []
     categories = {'local_active','tool_call','tool_ack','tool_cancel','assessment','generationComplete','turnComplete',
                   'interaction_status','interrupted','local_idle','stall','recovery','close','socket_end','setup_complete','pcm',
-                  'voice_requested','voice_authorized','voice_transcript_match','context_update','usage'}
+                  'voice_requested','voice_authorized','voice_transcript_match','context_update','usage',*ERROR_KINDS}
+    quota_windows = []
     for trial in trials:
         events = trial['events']
+        started = datetime.fromisoformat(trial['started_utc'])
+        for sample in quota_window_samples(trial):
+            quota_windows.append({'case': trial['case'], 'profile': trial['profile'], 'repetition': trial['repetition'],
+                                  'seed': trial.get('seed'), 'quota_arm': trial.get('quota_arm'), 'started_utc': trial['started_utc'],
+                                  'approx_event_utc': (started + timedelta(microseconds=sample['ns']//1000)).isoformat(),
+                                  **sample})
         incidents = [(r, 'stall') for r in events if r['kind']=='stall']
+        incidents += [(r, r.get('reason_category') or r['kind']) for r in events if r['kind'] in ERROR_KINDS][:6]
         silent_acks = {generation(r): r['ns'] for r in events if r['kind']=='tool_ack' and
                        all(not outcome.get('speak') for outcome in r['outcomes'])}
         incidents += [(r, 'pcm_after_silent_ack') for r in events if r['kind']=='pcm' and
@@ -273,11 +349,16 @@ def write_reports(inputs, output):
             if pcm_after:
                 incidents.append((pcm_after, 'pcm_after_terminal_without_new_input'))
         for incident, reason in incidents[:12]:
-            timelines.append({'case': trial['case'], 'profile': trial['profile'], 'repetition':trial['repetition'],
+            timelines.append({'case': trial['case'], 'profile': trial['profile'], 'repetition':trial['repetition'], 'seed': trial.get('seed'),
                               'incident':reason,'anchor_ns':incident['ns'],
                               'events':[r for r in events if r['kind'] in categories and
                                         incident['ns']-9*SECOND <= r['ns'] <= incident['ns']+7*SECOND]})
     (output/'failure-timelines.json').write_text(json.dumps(timelines, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    if quota_windows:
+        with (output/'quota-windows.csv').open('w', encoding='utf-8', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(quota_windows[0]))
+            writer.writeheader()
+            writer.writerows(quota_windows)
     return summaries
 
 
@@ -285,5 +366,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input', nargs='+', type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--quota-tpm', type=int, default=65_000)
     args = parser.parse_args()
-    print('Summarized trials:', len(write_reports(args.input, args.output)))
+    if args.quota_tpm <= 0:
+        parser.error('--quota-tpm must be positive')
+    print('Summarized trials:', len(write_reports(args.input, args.output, args.quota_tpm)))

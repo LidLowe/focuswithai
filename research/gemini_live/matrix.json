@@ -37,5 +37,5 @@
     "probe": {"scene_seconds": 12, "episodes": 6, "important_repetitions": 1},
     "benchmark": {"scene_seconds": 20, "episodes": 30, "important_repetitions": 3}
   },
-  "important": ["b-original", "b-outcome", "b-silent", "b-default", "c-pause-generation", "c-pause-ack", "g-blocking", "g-single", "g-dual"]
+  "important": ["b-outcome", "b-silent", "g-single", "g-dual"]
 }
