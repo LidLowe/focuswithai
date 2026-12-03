@@ -98,8 +98,24 @@ def summarize(raw):
     for route in ('manual', 'proactive'):
         requested = [row for row in kinds['voice_requested'] if row['route'] == route]
         received = [voice_first[row['voice']] for row in requested if row['voice'] in voice_first]
+        near_grant, after_terminal = [], []
+        for grant in (r for r in kinds['voice_authorized'] if r['route'] == route):
+            later_input = min((r['ns'] for r in kinds['explicit'] if r['socket'] == grant['socket'] and
+                               r.get('voice') != grant['voice'] and r['ns'] > grant['ns']),
+                               default=grant['ns']+12*SECOND)
+            audio = [wire_time(r) for r in kinds['pcm'] if r['socket'] == grant['socket'] and
+                     grant['ns'] <= wire_time(r) < min(later_input, grant['ns']+12*SECOND)]
+            if audio:
+                first_pcm = min(audio)
+                near_grant.append(diff_seconds(first_pcm, grant['ns']))
+                end = terminals.get(generation(grant))
+                if end and end.get('terminal_wire_ns', end['ns']) < first_pcm:
+                    after_terminal.append(diff_seconds(first_pcm, end.get('terminal_wire_ns', end['ns'])))
         voice[route] = {'requested': len(requested), 'authorized': sum(row['route'] == route for row in kinds['voice_authorized']),
                         'verified_pcm': len(received), 'crossed_terminal': sum(m['crossed_terminal'] for _, m in received),
+                        'pcm_observed_near_grant': len(near_grant), 'first_pcm_after_terminal': len(after_terminal),
+                        'grant_to_first_candidate_pcm_s': percentiles(near_grant),
+                        'terminal_to_first_candidate_pcm_s': percentiles(after_terminal),
                         'request_to_pcm_s': percentiles(diff_seconds(wire_time(voice_first[v['voice']][0]), v['ns'])
                                                       for v in requested if v['voice'] in voice_first),
                         'authorization_to_pcm_s': percentiles(diff_seconds(wire_time(p), m['authorization_ns']) for p, m in received)}
@@ -229,7 +245,8 @@ def write_reports(inputs, output):
         base.update({f'pcm_{key}': row['pcm'].get(key,0) for key in ('unrequested_chunks','unrequested_bytes','unrequested_seconds','ambiguous_chunks')})
         base.update({key: row['traffic'][key] for key in ('in_bytes','out_bytes')})
         for mode, info in row['voice'].items():
-            base.update({f'{mode}_{key}': info[key] for key in ('requested','verified_pcm','crossed_terminal')})
+            base.update({f'{mode}_{key}': info[key] for key in ('requested','verified_pcm','crossed_terminal',
+                                                              'pcm_observed_near_grant','first_pcm_after_terminal')})
         rows.append(base)
     if rows:
         with (output/'summary.csv').open('w', encoding='utf-8', newline='') as stream:
@@ -249,6 +266,12 @@ def write_reports(inputs, output):
                       generation(r) in silent_acks and silent_acks[generation(r)] <= wire_time(r)][:2]
         incidents += [(r, r['reason']) for r in events if r['kind']=='assessment' and r['reason'] in ('repeated_ref','expired_ref','repeated_call_id')][:4]
         incidents += [(r, 'voice_after_terminal') for r in events if r['kind']=='voice_transcript_match' and r['crossed_terminal']][:4]
+        if trial['profile'] == 'single-request':
+            terminal_events = [r for r in events if r['kind']=='local_idle']
+            pcm_after = next((r for r in events if r['kind']=='pcm' and terminal_events and
+                              wire_time(r) > terminal_events[0].get('terminal_wire_ns', terminal_events[0]['ns'])), None)
+            if pcm_after:
+                incidents.append((pcm_after, 'pcm_after_terminal_without_new_input'))
         for incident, reason in incidents[:12]:
             timelines.append({'case': trial['case'], 'profile': trial['profile'], 'repetition':trial['repetition'],
                               'incident':reason,'anchor_ns':incident['ns'],

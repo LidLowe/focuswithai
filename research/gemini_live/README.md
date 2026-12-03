@@ -18,6 +18,8 @@ python -m unittest discover -s . -p 'test_*.py'
 python lab.py --profile probe --jobs 5 --seed 901 --output results/probe
 python lab.py --profile benchmark --jobs 6 --seed 1709 --output results/benchmark --cases b-original b-outcome b-silent b-default c-pause-generation c-pause-ack g-blocking g-single g-dual
 python metrics.py results/probe results/benchmark --output results/reports
+python voice_order.py --output results/voice-order
+python metrics.py results/voice-order --output results/voice-report
 ```
 
 `matrix.json` defines individual arms and repetition counts. Supply additional
@@ -28,6 +30,11 @@ use independent WebSockets. Reusing an output directory skips completed files.
 Raw JSON and derived CSV/JSON are kept in the ignored `results` directory. The
 `focuswithai-preamble.txt` fixture is a static snapshot of the synthetic form of
 the application instructions as of `2e9fb0d`.
+
+`voice_order.py` sends a single assessment that requests speech and then
+listens without further application messages. It repeats blocking, asynchronous
+default and asynchronous `WHEN_IDLE` three times each. PCM after a terminal
+event is observable independently of marker recognition in the transcript.
 
 ## Experimental controls
 
