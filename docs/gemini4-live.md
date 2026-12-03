@@ -1,8 +1,8 @@
 # Gemini 4 Live migration
 
-Recovery point: `pre-gemini4-e15d55d`. The migration branch is separate from
+The recovery tag is `pre-gemini4-e15d55d`. The migration branch is separate from
 `master`. All protocol probes used generated JPEGs and the configured Gemini
-credential from Windows Credential Manager. No microphone input was sent.
+credential from Windows Credential Manager. Microphone capture is disabled.
 
 ## Phase 0 evidence
 
@@ -12,15 +12,17 @@ credential from Windows Credential Manager. No microphone input was sent.
 | Video only | Twenty-two JPEGs sent at approximately 1 FPS produced five valid tool reports without an explicit request. Two reports carried the previous scene code. |
 | Mixed input | Video continued across server responses. Explicit classification with an attached image worked. A delayed report still carried an old scene code. |
 | Native audio | MINIMAL + BLOCKING produced an assessment followed by 80,642 bytes of PCM during the same response. |
+| Proactive speech | A separate video-only probe sent 12 JPEGs and received four tool calls. One call proposed a current spoken recommendation and produced 122,880 bytes of PCM in its response. |
 | Asynchronous speech | MINIMAL + NON_BLOCKING with WHEN_IDLE produced PCM after the first turnComplete. |
 | Thinking levels | LOW, MEDIUM and HIGH opened sessions with NON_BLOCKING tools. Each sent intermediate audio with IN_PROGRESS. None produced a structured assessment in the 32-second observation period. |
 | Preamble update | The tool result echoed the revised policy identifier after an in-session contextUpdate. |
 | Resumption | A new WebSocket accepted a server-issued handle and retained the revised policy identifier. |
 | Token accounting | The API provided promptTokenCount and modality details. The last video-only sample reported 2,114 prompt tokens, including 924 IMAGE tokens. These are provider-reported snapshots. |
 
-The short probes establish the wire behavior and do not measure 60-minute
-stability, prove that every visual change generates an assessment, or establish
-that Google applies compression at an exact observed promptTokenCount.
+The short probes establish the wire behavior. Use the soak test for 60-minute
+stability and the six-scene benchmark for assessment coverage. Context size
+snapshots show changes in token counts, with compression timing internal to
+the provider.
 
 ## Runtime design derived from the probes
 
@@ -28,6 +30,7 @@ Use MINIMAL and BLOCKING tool declarations. The serialized WebSocket writer
 sends JPEGs independently of any pending tool result or generation. The reader
 continues to process server messages while audio is queued locally. A proactive
 report must echo the short random reference rendered into the transmitted JPEG.
+Capture deduplication runs before the encoder adds the ribbon to a transport copy.
 An explicit request has its own reference and includes the current evidence.
 References map to their original local capture and observation generation. Late,
 unknown, expired and superseded references cannot initiate an intervention.
@@ -41,8 +44,67 @@ could interrupt it. A timeout restores the session rather than assigning a
 score to silence. The existing privacy checks run before sending visual input
 and again before applying an assessment. Resume handles stay in memory.
 
-Sources: [Live overview](https://aistudio.google.com/docs/live-api),
-[capabilities](https://aistudio.google.com/docs/live-api/capabilities),
-[session management](https://ai.google.dev/gemini-api/docs/live-session),
-[tool use](https://aistudio.google.com/docs/live-api/tools),
-[WebSocket reference](https://aistudio.google.com/api-reference/live).
+## Benchmark method
+
+Replay a repeating two-minute sequence with six synthetic scenes: engineering
+textbook in Chrome, notes in Notepad, circuit solver in an IDE, LTspice
+preferences, an arcade game in Chrome, and a lab checklist. Each scene lasts 20
+seconds. Replay uses 1920×1080 JPEGs at quality 80 and a one-second capture tick.
+The request-driven runs use the same reference implementation and a two-second
+analysis setting. The streaming run uses a maximum of one image per second and
+an eight-second fallback and static frame refresh. The replay measures network
+and application scheduling with real Gemini. The separate Windows fixture
+exercise adds actual window acquisition and reads unique calibration numbers
+that exist only in rendered pixels.
+
+Capture-to-assessment is sampled only for successfully correlated observations
+that carry a frame. Coverage is the share of scene occurrences that produced a
+valid assessment. Scene-change latency includes the local stabilization,
+network, and provider response, and is reported only when a scene produces a
+correct result. Report video-initiated results separately from explicit requests.
+Local WebSocket send completion is a boundary for the application, and the
+provider does not expose isolated inference time. WebSocket byte totals refer
+to application payloads. `promptTokenCount` and its modality details describe
+provider snapshots. Summing the snapshots counts recurring context repeatedly.
+Recording-level latency percentiles come from the profiler's bounded
+histogram. Resource summaries use the retained samples and identify their
+sample count. The first audio-chunk timestamp measures delivery to the client.
+Device playback timing comes from the separate fixture test with sound enabled.
+
+## Initial ten-minute comparison
+
+The first pair of request-driven runs uses `NON_BLOCKING` and `SILENT` in
+both models. Native streaming uses `MINIMAL`, `BLOCKING`, and the eight-second
+fallback. All three runs used real Gemini API sessions and the same scene
+sequence.
+
+| Mode | Exact matches | Scenes with an assessment | Capture to assessment P50 / P95 / P99 | Scene change to correct assessment P95 |
+| --- | ---: | ---: | ---: | ---: |
+| Gemini 3.8 Live, request | 303/304 | 30/30 | 1.73 / 2.82 / 3.43 s | 3.13 s |
+| Gemini 4 Live, request | 280/280 | 30/30 | 1.73 / 3.27 / 3.97 s | 3.43 s |
+| Gemini 4 Live, video + fallback | 66/68 | 30/30 | 3.11 / 4.60 / 5.43 s | 9.09 s |
+
+The native run had 24 video-initiated and 44 explicit assessments. Fifteen
+scenes first received a correct assessment through video and 14 through an
+explicit request. Their respective P95 scene-change latencies were 4.67 s
+and 11.15 s. One scene produced an assessment without a correct classification.
+Both errors occurred on the same lab checklist scene, in explicit requests
+that did not carry a JPEG. This establishes co-occurrence in that run.
+All off-task scenes produced a correct `OFF_TASK` classification. The runtime
+rejected nine known stale assessments and one uncorrelated call. It discarded
+18 audio chunks that lacked a current, authorized speech association.
+
+The native run sent 135 video messages and 31 explicit JPEGs. WebSocket
+payloads totalled 16.82 MB outbound and 0.30 MB inbound. The run averaged 2.02%
+of one CPU core and reached 73.9 MiB of working set in the recorded samples.
+One server `GoAway` led to a successful resume and another assessment. The
+largest reported prompt snapshot was 15,544 tokens. The final snapshot reported
+12,149 prompt tokens, of which 5,582 were marked TEXT and 5,170 IMAGE.
+
+## References
+
+- [Live overview](https://aistudio.google.com/docs/live-api)
+- [Capabilities](https://aistudio.google.com/docs/live-api/capabilities)
+- [Session management](https://ai.google.dev/gemini-api/docs/live-session)
+- [Tool use](https://aistudio.google.com/docs/live-api/tools)
+- [WebSocket reference](https://aistudio.google.com/api-reference/live)
