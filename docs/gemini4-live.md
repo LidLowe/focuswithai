@@ -163,6 +163,41 @@ requires an independent assessment that reaches the persistence deadline before
 intervention eligibility. Local commentary policy checks permission before
 server speech and again before playback.
 
+## Stabilization benchmark results
+
+The two candidate repetitions used `fd85869`, Gemini 4 Live MINIMAL and
+BLOCKING, 1920×1080 JPEG at quality 80, one-second capture, six-second fallback,
+eight-second static video refresh, and the same 30 episodes in 600 seconds.
+The test excludes real window capture and physical playback. Successful
+latency samples include episodes with a correct result. Coverage retains all
+30 episodes in each denominator.
+
+| Run | Valid / correct coverage | Correct accepted assessments | Scene P50 / P95 / P99 | Capture P95 | Images | Missing assessments | Unrequested PCM chunks |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| Previous 8/8 | 30/30 / 29/30 | 66/68 | 2.83 / 9.09 / 11.32 s | 4.60 s | 166 | 0 | 18 |
+| Previous 2/2 | 29/30 / 29/30 | 132/132 | 2.31 / 11.53 / 13.23 s | 3.60 s | 424 | 36 | 150 |
+| 6/8, first repetition | 30/30 / 29/30 | 84/89 | 3.47 / 5.47 / 8.15 s | 4.83 s | 198 | 2 | 906 |
+| 6/8, second repetition | 30/30 / 30/30 | 86/89 | 3.28 / 9.99 / 13.43 s | 3.97 s | 193 | 3 | 940 |
+
+Both repetitions detected every off-task episode. The second contained one
+false OFF_TASK result. Freshness gaps, measured with a common seven-second
+validity window, were 135.73 s and 130.93 s versus 173.50 s with 2/2. Outbound
+traffic fell from 42.37 MB to 19.99 MB and 19.52 MB. Inbound traffic increased
+from 2.28 MB to 9.70 MB and 9.93 MB. The runtime discarded all 906 and 940
+unauthorized PCM chunks. Each of those chunks followed a tool acknowledgement
+in the active generation. That establishes ordering and leaves the provider's
+reason for synthesizing speech unresolved. The watchdog activated three
+times in each repetition. Neither repetition exhibited the baseline's single
+25-second stall. Delays also included recovery and occasional handshake
+timeouts. Three confirmations were recorded in the first replay, with a
+9.91-second P95 from scene change. The second replay's confirmation P95 was
+19.63 seconds.
+
+The candidate reaches assessment coverage and reduces missing explicit
+assessments compared with 2/2. Both runs exceed the scene P50 and capture P95
+targets. The upper tail, accuracy, and return traffic leave the candidate
+experimental. The stable Gemini 3.8 path remains the production choice.
+
 ## References
 
 - [Live overview](https://aistudio.google.com/docs/live-api)

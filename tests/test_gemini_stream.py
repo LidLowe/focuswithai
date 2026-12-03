@@ -104,6 +104,26 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(GenerationStalled):
             transport.check_generation(generation.progress + 13, 25)
 
+    def test_cancelled_tool_drops_late_pcm_after_sustained_utterance(self):
+        transport = live_transport(CONFIG)
+        stamp = Stamp('sprint', 1, 2)
+        transport.current = lambda value: value == stamp
+        blob = {'mimeType': 'audio/pcm;rate=24000', 'data': base64.b64encode(bytes(40)).decode('ascii')}
+        with patch('gemini_stream.time.monotonic', return_value=10):
+            transport.begin_response()
+        generation = transport.generation
+        generation.assessment = Observation(stamp, 1, 'fixture', 10, None, 'explicit')
+        generation.speech_call = 'voice'
+        for now in (10, 16, 22, 28, 34):
+            with patch('gemini_stream.time.monotonic', return_value=now):
+                transport.audio_parts({'modelTurn': {'parts': [{'inlineData': blob}]}})
+                self.assertEqual(transport.inbox.get_nowait().kind, 'AUDIO')
+                transport.check_generation(now + 6, 25)
+        transport.cancel_tool_calls(['voice'])
+        self.assertEqual(transport.inbox.get_nowait().kind, 'INTERRUPTED')
+        transport.audio_parts({'modelTurn': {'parts': [{'inlineData': blob}]}})
+        self.assertTrue(transport.inbox.empty())
+
     async def test_stalled_generation_recovers_cleanly_when_resume_is_rejected(self):
         config = {**CONFIG, 'activity_send_remote_images': False}
         setups, transports = [], []
