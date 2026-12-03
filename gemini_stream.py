@@ -133,8 +133,6 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             self.foreground_stamp = event.stamp
             if kind == 'SCREEN_FRAME':
                 self.pending_frame = self.latest_frame = event if self.allow_images and event.data is not None else None
-                if self.latest_frame is None:
-                    self.observations.clear()
             elif kind == 'COMMENTARY_REQUEST':
                 self.commentary_request = event.data
             elif kind == 'ACTIVITY_DURATION':
@@ -153,7 +151,7 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         self.pending_frame = self.latest_frame = self.pending_request = None
         self.commentary_request = None
         self.context_values.clear()
-        self.observations.clear()
+        # Retain only bounded references so delayed calls can be counted and rejected.
         self.changes_pending = False
         self.speaking = self.speaking_call = None
         # Keep the in-flight generation until a real terminal event; its stamp
@@ -213,8 +211,9 @@ class Gemini4LiveTransport(GeminiLiveTransport):
 
     async def _write(self, value, *, trace=None, reply=False):
         try:
-            await asyncio.wait_for(self._send_json(value, trace=trace, reply=reply), 5)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(5):
+                await self._send_json(value, trace=trace, reply=reply)
+        except TimeoutError:
             raise LiveProtocolError('Gemini 4 Live: истёк тайм-аут отправки.') from None
 
     def binding(self, event, ref, source, frame=None, requested=None):
@@ -287,6 +286,8 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         while True:
             message = await self._message()
             if 'goAway' in message:
+                if self.profiler and self.profiler.active:
+                    self.profiler.active.tally('go_away')
                 raise LiveGoAway('Gemini 4 Live прислал GoAway.')
             if 'sessionResumptionUpdate' in message:
                 update = message['sessionResumptionUpdate']
@@ -344,11 +345,14 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             binding = self.observations.get(ref)
         now = time.monotonic()
         if (binding is None or binding.sequence <= self.last_report or not self.current(binding.stamp)
+                or binding.source == 'video' and self.latest_frame is None
                 or now - binding.started > self.age_limit):
             recording = self.profiler.active if self.profiler else None
             if recording:
-                if binding and binding.trace:
+                if binding and binding.trace and binding.trace.outcome is None:
                     binding.trace.assessment('classifications_stale')
+                elif binding:
+                    recording.tally('duplicate_or_expired_tool_calls')
                 else:
                     recording.tally('uncorrelated_tool_calls')
             return {'speak': False}

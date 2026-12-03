@@ -60,7 +60,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
             await ws.send_json({'serverContent': {'turnComplete': True, 'interactionStatus': 'IN_PROGRESS'}})
             first_video.set()
             await next_video(ws)
-            fresh = next(iter(transport.observations))
+            fresh = next(reversed(transport.observations))
             self.assertNotEqual(old, fresh)
             second_video.set()
             for key in (old, fresh):
