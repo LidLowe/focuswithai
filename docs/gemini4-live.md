@@ -220,6 +220,39 @@ experimental. The stable Gemini 3.8 path remains the production choice.
   now shields transport cleanup from sprint cancellation and the test asserts
   that the client session is closed.
 
+## Continuous Windows replay
+
+The final cleanup revision `e006e0f` ran for 3,600.39 seconds on Windows with
+the same six synthetic scenes and 6/8-second settings. The recorder saw no
+monitor gaps and the runner exited successfully. This replay used synthetic
+frames and a timed PCM sink. The separate targeted validation exercised real
+window acquisition and the physical Windows audio path.
+
+- The application accepted 531 assessments, including 514 correct. It covered
+  179 of 180 episodes with a valid assessment and 174 with a correct one.
+  It detected 29 of 30 off-task episodes.
+- Scene-change-to-correct-assessment P50/P95/P99 were 3.29/5.44/10.45 s.
+  Capture-to-assessment P95 was 4.60 s. The longest interval between accepted
+  assessments was 32.85 s. The runtime recorded 22 transitions to confirmed
+  distraction. The corresponding scene-change P95 was 18.92 s.
+- The watchdog fired 14 times and the application attempted 17 reconnects.
+  Eleven resumed sessions subsequently produced an assessment. Three resumed
+  attempts failed setup and exercised the fresh-session path. The profiler
+  recorded 138 reductions in provider-reported prompt size. Those samples
+  describe observed context size rather than exact compression events.
+- The app submitted six manual commentary requests. Two reached the timed
+  local sink, which consumed 369,120 bytes of authorized PCM. The transport
+  dropped 2,121 unrequested chunks, including 2,026 after an acknowledgement.
+  The physical audio check separately verified a manual response on the default
+  SDL device.
+
+The continuous run demonstrates one-hour test completion with recovery.
+Connection churn, gaps between assessments, remaining classification errors,
+and provider-generated PCM keep Gemini 4 Live at the experimental stage.
+The repository includes 106 passing automated tests and four opt-in tests
+skipped by the default run. The separate real API experiments and Windows
+fixtures provide integration evidence.
+
 ## References
 
 - [Live overview](https://aistudio.google.com/docs/live-api)
