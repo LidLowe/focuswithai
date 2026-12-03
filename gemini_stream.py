@@ -95,10 +95,11 @@ class AssessmentSchedule:
     def next(self, interval):
         if self.manual is not None:
             return self.manual_at, 'manual'
-        if self.confirmation_at is not None:
-            return self.confirmation_at, 'confirmation'
         previous = max(self.asked_at or 0, self.accepted_at or 0)
         if previous:
+            if self.confirmation_at is not None:
+                refresh = previous + min(interval, 4)
+                return (self.confirmation_at, 'confirmation') if self.confirmation_at <= refresh else (refresh, 'overdue')
             return previous + interval, 'overdue'
         return (self.first_video or self.started) + .85, self.reason
 
@@ -230,6 +231,11 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             self.schedule.evidence_task.cancel()
             self.schedule.evidence_task = None
 
+    def confirm_at(self, stamp, deadline):
+        if self.schedule and self.schedule.event.stamp == stamp and self.schedule.confirmation_at != deadline:
+            self.schedule.confirmation_at = deadline
+            self.wake_writer.set()
+
     async def close(self):
         self.cancel_evidence_wait()
         await super().close()
@@ -318,9 +324,15 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         schedule.manual = schedule.manual_at = None
         if reason == 'confirmation':
             schedule.confirmation_at = None
+        first_request = schedule.asked_at is None and schedule.accepted_at is None
         schedule.asked_at = now
         self.protocol_event('assessment_dispatch', reason=reason, delay=round(now-deadline, 4),
                             evidence_wait=round(now-schedule.evidence_wait, 4) if schedule.evidence_wait is not None else None)
+        self.measure('assessment_dispatch_delay', deadline, now)
+        if first_request and reason not in ('manual', 'confirmation'):
+            self.measure('scene_to_fallback_request', schedule.started, now)
+        if schedule.evidence_wait is not None:
+            self.measure('waiting_fresh_evidence', schedule.evidence_wait, now)
         schedule.evidence_wait = None
         await self.explicit(self.make_request(schedule.event.data), requested, frame, reference, reason)
         return True, None
@@ -347,6 +359,8 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             if generation and generation.ack_id == ident:
                 generation.ack_id = None
                 generation.tool_sent = generation.progress = time.monotonic()
+                if generation.assessment and self.last_accepted_at is not None:
+                    self.measure('assessment_to_tool_ack', self.last_accepted_at, generation.tool_sent, generation.assessment)
                 generation.phase = Phase.AUDIO if generation.speech_call else Phase.TERMINAL
 
     @staticmethod
@@ -603,6 +617,7 @@ class Gemini4LiveTransport(GeminiLiveTransport):
                 self.measure('scene_to_proactive_assessment', self.schedule.started, now, binding)
         generation.assessment = binding
         generation.progress = self.last_accepted_at = now
+        self.measure('generation_to_valid_tool_call', generation.started, now, binding)
         self.protocol_event('assessment_accepted', source=binding.source)
         self.last_report = binding.sequence
         self.assessment_sources[binding.source] += 1
@@ -650,6 +665,12 @@ class Gemini4LiveTransport(GeminiLiveTransport):
                 recording = self.profiler.active if self.profiler else None
                 if recording:
                     recording.tally('unwanted_audio_chunks')
+                    if generation and generation.tool_sent is not None:
+                        recording.tally('unwanted_pcm_after_ack')
+                    elif generation and generation.assessment:
+                        recording.tally('unwanted_pcm_after_assessment')
+                    else:
+                        recording.tally('unwanted_pcm_without_assessment')
                 continue
             try:
                 pcm = base64.b64decode(blob['data'], validate=True)
@@ -679,7 +700,10 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         if completed:
             self.emit(completed, 'END')
         if pending and completed is not pending and pending.trace:
-            pending.trace.assessment('classifications_failed', category='missing_assessment')
+            if completed:
+                pending.trace.recording.tally('explicit_replaced_by_proactive', scope=pending.trace.scope)
+            else:
+                pending.trace.assessment('classifications_failed', category='missing_assessment')
         self.record_usage(completed or pending, self.usage_snapshot)
         self.profile_turn = None
         self.usage_snapshot = {}

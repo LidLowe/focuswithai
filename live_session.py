@@ -246,6 +246,10 @@ class LiveSession:
         return (not self.block_reason and stamp == self.stream.stamp
                 and (not self.observation_current or self.observation_current(stamp)))
 
+    def confirm_at(self, deadline):
+        if self.native and self.stream.stamp and not self.block_reason:
+            self.native.confirm_at(self.stream.stamp, deadline)
+
     async def _send_stream(self, transport, generation, wake):
         while self.stream.generation == generation:
             await wake.wait()

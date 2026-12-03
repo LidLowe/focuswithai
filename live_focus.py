@@ -89,9 +89,9 @@ class LiveFocus:
         correction = decision.corrected
         if correction and correction[0] == self.owner.signature and now < correction[1]:
             return False
-        confirmed = (decision.confirmations >= 1 and decision.first_off is not None
-                     and now - decision.first_off >= decision.confirmation
-                     and result.classification is Classification.OFF_TASK and result.relevance <= .40)
+        deadline = decision.confirmation_deadline()
+        confirmed = (decision.confirmations >= 1 and deadline is not None and now >= deadline
+                     and decision.is_distraction(result))
         return self.gate.allows(kind, result, now, active=True, current=True,
                                 enabled=ALARMS[kind] not in self.notifier.disabled,
                                 busy=self.audio.busy or self.notifier.player.busy,
@@ -118,9 +118,14 @@ class LiveFocus:
             kind, expires = self.pending_request
             if now >= expires or session.command('COMMENTARY_REQUEST', kind):
                 self.pending_request = None
-        if now - session.finished_at <= 2 * session.interval + 2:
+        if self.assessment_fresh(now):
             return session.result
         return None
+
+    def assessment_fresh(self, now):
+        session = self.session
+        limit = 7 if session.streaming else 2 * session.interval + 2
+        return now - session.finished_at <= limit
 
     def output(self, msg):
         session = self.session
@@ -148,9 +153,10 @@ class LiveFocus:
                 return
             event = ALARMS[kind]
             now = time.monotonic()
-            _, _, confirmed = self.owner.decision.evaluate(now, session.result, session.finished_at, self.owner.signature)
+            _, _, confirmed = self.owner.decision.evaluate(now, session.result, session.finished_at, self.owner.signature,
+                                                           fresh_confirmation=session.streaming)
             correction = self.owner.decision.corrected
-            if now - session.finished_at > 2 * session.interval + 2:
+            if not self.assessment_fresh(now):
                 LOG.debug("Gemini Live commentary rejected: classification expired")
                 return
             if correction and correction[0] == self.owner.signature and now < correction[1]:
@@ -162,6 +168,7 @@ class LiveFocus:
                 requested=session.requested == kind, returned=session.previous_label == 'OFF_TASK')
             session.requested = None
             if accepted:
+                accepted_at = session.finished_at
                 def started():
                     session.last_comment = line
                     self.gate.record(time.monotonic(), kind)
@@ -170,7 +177,7 @@ class LiveFocus:
 
                 def current():
                     return (self.current(msg.stamp) and self.sound_allowed()
-                            and time.monotonic() - session.finished_at <= 2 * session.interval + 2)
+                            and time.monotonic() - accepted_at <= (25 if session.streaming else 2 * session.interval + 2))
 
                 async def prelude():
                     await self.notifier.live_alarm(event)

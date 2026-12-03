@@ -16,6 +16,14 @@ from voicepack import Event, VoicePackNotifier
 
 
 class GateTests(unittest.TestCase):
+    def test_native_confirmation_requires_new_assessment_after_persistence_deadline(self):
+        decision = DecisionEngine({'activity_confirmation_seconds': 5})
+        result = Result('game', Classification.OFF_TASK, .1, .9, 'fixture', Recommendation.AUDIO_WARNING, 'step')
+        self.assertFalse(decision.evaluate(10, result, 10, 'scene', fresh_confirmation=True)[2])
+        self.assertFalse(decision.evaluate(13, result, 13, 'scene', fresh_confirmation=True)[2])
+        self.assertFalse(decision.evaluate(16, result, 13, 'scene', fresh_confirmation=True)[2])
+        self.assertTrue(decision.evaluate(17, result, 17, 'scene', fresh_confirmation=True)[2])
+
     def test_policy(self):
         gate = CommentaryGate({'live_proactive': True}, 15)
         result = Result('game', Classification.OFF_TASK, .1, .9, 'fixture', Recommendation.AUDIO_WARNING, 'step')

@@ -277,12 +277,22 @@ class FocusController:
                 facts, frame = context.snapshot(now, phase.context, self.meter.score)
                 result = self.live.sample(now, phase, signature, facts, frame)
                 finished = self.live.session.finished_at
-                if result and self.consumed != finished:
+                new_result = result is not None and self.consumed != finished
+                if new_result:
                     self.consumed = finished
                     context.decision(now, result)
                 self.state, weight, confirmed = self.decision.evaluate(
-                    now, result, finished, signature,
+                    now, result, finished, signature, fresh_confirmation=self.live.session.streaming,
                 )
+                if self.live.session.streaming:
+                    deadline = self.decision.confirmation_deadline()
+                    if confirmed or deadline is None:
+                        self.live.session.confirm_at(None)
+                    elif new_result:
+                        self.live.session.confirm_at(deadline)
+                    if recording and confirmed and not self.confirmed and self.acquisition.scene_entered is not None:
+                        recording.latency('scene_to_confirmed_distraction', int(self.acquisition.scene_entered * 1e9),
+                                          clock(), recording.scope(self.live.session.stream.stamp))
                 self.reason = result.reason if result else self.live.session.error or 'Ожидаю подтверждения от Gemini Live.'
                 self.next_action = result.suggested_next_step if confirmed else None
             if self.observe:

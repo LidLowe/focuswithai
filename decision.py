@@ -22,13 +22,20 @@ class DecisionEngine:
         self.reset()
         self.corrected = (signature, now + 120)
 
-    def evaluate(self, now, result, result_at, signature):
+    @staticmethod
+    def is_distraction(result):
+        return result.classification == Classification.OFF_TASK and result.relevance <= .40
+
+    def confirmation_deadline(self):
+        return self.first_off + self.confirmation if self.first_off is not None else None
+
+    def evaluate(self, now, result, result_at, signature, *, fresh_confirmation=False):
         if self.corrected and self.corrected[0] == signature and now < self.corrected[1]:
             return ActivityState.UNCERTAIN, 0, False
         if result is None or result.confidence < self.min_confidence:
             self.first_off, self.confirmations, self.last = None, 0, None
             return ActivityState.UNCERTAIN, 0, False
-        if result.classification == Classification.OFF_TASK and result.relevance <= .40:
+        if self.is_distraction(result):
             if self.last != result_at:
                 self.confirmations += 1
                 self.last = result_at
@@ -36,7 +43,10 @@ class DecisionEngine:
                 self.first_off = now
             duration = now - self.first_off
             factor = result.confidence * (1 - result.relevance) * min(1, .6 + duration / 40)
-            return ActivityState.OFF_TASK, factor, self.confirmations >= 2 and duration >= self.confirmation
+            confirmed = self.confirmations >= 2 and duration >= self.confirmation
+            if fresh_confirmation:
+                confirmed = confirmed and self.last >= self.confirmation_deadline()
+            return ActivityState.OFF_TASK, factor, confirmed
         self.first_off, self.confirmations, self.last = None, 0, None
         if result.classification == Classification.ON_TASK:
             return ActivityState.ON_TASK, result.confidence, False

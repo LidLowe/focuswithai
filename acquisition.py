@@ -76,6 +76,7 @@ class Acquisition:
         self.last_visual_change_at = None
         self.scene_anchor = None
         self.semantic_scene = 0
+        self.scene_entered = None
         refresh = config.get('live_video_refresh_seconds', 8)
         self.video_refresh = refresh if (config.get('gemini_live_model') == 'gemini-4-live'
                                          and type(refresh) is int and 1 <= refresh <= 120) else None
@@ -172,6 +173,7 @@ class Acquisition:
             self.context.browser = None
         if window != self.context.window:
             self.reset_frame()
+            self.scene_entered = now
             if self.capture_sprint:
                 self.capture_skip = 'foreground_changed'
         self.context.sample(now, window)
@@ -238,6 +240,7 @@ class Acquisition:
                         elif frame.significantly_differs(self.scene_anchor):
                             self.scene_anchor = frame
                             self.semantic_scene += 1
+                            self.scene_entered = frame.captured_at
                     self.last_capture = time.time()
                     self.last_size = {'width': frame.width, 'height': frame.height, 'bytes': len(frame.data)}
                     self.last_source_size = frame.source_size
