@@ -147,6 +147,18 @@ comes from the WebSocket reason. The shorter percentiles in the failed arm
 come from only three successful scenes. The paired measurements are too few
 to establish an effect on P95 or model stalls.
 
+The follow-up AI Studio chart shows two comparable peaks of approximately
+60,000–61,000 input TPM against the displayed 65,000 limit. The positions and
+values are read from the axes at minute-level precision. The first peak, near
+06:09 on the UTC−8 axis (19:09 local), overlaps the end of prefilled pair 1.
+That run received assessments for all six scenes. The second peak, near
+06:14 (19:14 local), aligns with the quota close at 06:13:55.75 in prefilled
+pair 2. The chart shows little usage near the separate prefill rejection at
+06:01:20.72. The WebSocket reasons confirm quota enforcement in both failures.
+This chart supports the timing of the second failure, while the specific
+quota dimension and Google's accounting value for the rejected turns remain
+unresolved. Both later peaks sit below the visible 65,000 line.
+
 ### What the metrics can establish
 
 - Coverage counts all scheduled scenes. Accuracy uses accepted assessments.
