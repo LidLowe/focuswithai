@@ -60,8 +60,8 @@ async def feed_selection(trial):
         if trial.config['voice_mode'] != 'none' and scene % 6 == 2 and now-scene_start >= 5:
             trial.queue_voice('manual', scene)
         pending = next((voice for voice, row in trial.voices.items() if row['episode']==scene and 'dispatched' not in row), None)
-        if pending and latest:
-            trial.voices[pending].setdefault('reference', latest['reference'])
+        if pending and latest and trial.voices[pending]['route']=='manual':
+            trial.voices[pending]['reference'] = latest['reference']
         for socket in {observer, trial.speaker}:
             if socket.busy_since is not None and now-socket.busy_since >= 25 and not socket.force_close:
                 socket.event('stall', seconds=now-socket.busy_since)

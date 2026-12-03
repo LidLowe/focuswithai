@@ -110,6 +110,10 @@ class Trial:
             return False
         if record['episode'] != self.episode():
             return False
+        if self.config.get('schedule'):
+            evidence = self.evidence.get(record.get('reference'))
+            if not evidence or time.perf_counter_ns()-self.started-evidence['ns'] > 8e9:
+                return False
         record['dispatched'] = True
         context = ''
         if self.config.get('schedule'):
@@ -391,7 +395,7 @@ class Socket:
                     response['reason'] = result['reason']
             if voice:
                 self.trial.voices[voice]['dispatched'] = True
-                self.trial.voices[voice].setdefault('reference', result['reference'])
+                self.trial.voices[voice]['reference'] = result['reference']
                 self.grant(voice, ident)
                 response.update(commentary_text=self.trial.marker(voice),
                                 instruction='Speak only commentary_text once, then end this response.')

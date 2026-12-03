@@ -40,7 +40,8 @@ def speech_report(events):
         cancelled = next((e for e in period if e['kind']=='interrupted' or
                           (e['kind']=='tool_cancel' and grant.get('call') in e['calls'])), None)
         marker = next((m for m in matches[voice] if begin<=m['ns']<end and m['socket']==socket), None)
-        verified_pcm = [e for e in period if e['kind']=='pcm' and marker and generation(e)==generation(marker)]
+        verified_pcm = [e for e in period if e['kind']=='pcm' and marker and dispatch and
+                        generation(e)==generation(marker) and wire_time(e)>=dispatch['ns']]
         if cancelled and (not marker or cancelled['ns'] < marker['ns']):
             row.update(status='cancelled', cancelled_ns=wire_time(cancelled))
         elif verified_pcm and dispatch and row['reference']:
@@ -69,15 +70,20 @@ def trial_row(raw):
                                                    'off_task_episodes','off_task_detected','false_off_task_assessments')})
     row['off_task_episodes'] = sum(SCENES[e % len(SCENES)][1]=='OFF_TASK' for e in range(row['episodes']))
     row['missed_off_task'] = row['off_task_episodes'] - row['off_task_detected']
+    episodes_by_source, correct_by_source = {}, {}
     for source in ('video', 'explicit'):
         results = [r for r in accepted if r['source']==source]
-        row[f'{source}_coverage'] = len({r['episode'] for r in results})
+        episodes_by_source[source] = {r['episode'] for r in results}
+        row[f'{source}_coverage'] = len(episodes_by_source[source])
         first = {}
         for r in results:
             if r['label']==r['expected']:
                 first.setdefault(r['episode'], (r['ns'] - scenes[r['episode']])/SECOND)
         row[f'{source}_correct_coverage'] = len(first)
+        correct_by_source[source] = set(first)
         row[f'{source}_scene_p95_s'] = percentiles(first.values())['p95']
+    row['fallback_only_coverage'] = len(episodes_by_source['explicit']-episodes_by_source['video'])
+    row['fallback_only_correct_coverage'] = len(correct_by_source['explicit']-correct_by_source['video'])
     row['fallback_sent'] = sum(e['kind']=='explicit' and e['purpose']=='assessment' for e in events)
     ends = [0, *(r['ns'] for r in accepted), round(raw['duration_s']*SECOND)]
     row['longest_unassessed_s'] = max(b-a for a,b in zip(ends,ends[1:]))/SECOND

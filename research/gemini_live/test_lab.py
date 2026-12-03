@@ -1,7 +1,7 @@
 import unittest
 
 from metrics import SECOND, percentiles, quota_window_samples, summarize
-from protocol import case_config, setup, terminal
+from protocol import case_config, preamble, setup, terminal
 from quota import provider_diagnostics, reason_category, rolling_prompt_proxy, safe_message
 from selection import fallback_due, handover_at, selection_marker
 from selection_report import speech_report
@@ -13,6 +13,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(all(a['cadence']==arms[0]['cadence'] and a['episodes']==30 for a in arms))
         self.assertEqual([a['voice_mode'] for a in arms], ['tool','none','separate_turn','separate_socket'])
         self.assertTrue(all('sessionResumption' in setup(a, 'observer') for a in arms))
+        self.assertEqual(len({preamble(a,'observer') for a in arms}), 1)
 
     def test_fallback_waits_for_new_frame_or_activity_age(self):
         self.assertFalse(fallback_due(.8, 0, None, None, .02))
