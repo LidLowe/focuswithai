@@ -202,8 +202,9 @@ class LiveSession:
             self.invalidate()
         self.stream.put(kind, value, remember=False)
         # A manual action belongs to the next observation and must precede its trigger.
-        self.stream.pending.pop('ACTIVITY_DURATION', None)
-        self.stream.last_duration = None
+        if not self.streaming:
+            self.stream.pending.pop('ACTIVITY_DURATION', None)
+            self.stream.last_duration = None
         self.wake.set()
         return True
 
@@ -375,9 +376,6 @@ class LiveSession:
                 self.turn = msg.turn
                 self.requested = msg.requested
                 self.sent_at = msg.started_at if msg.started_at is not None else time.monotonic()
-                self.stream.last_duration = self.stream.last_seen
-                if 'COMMENTARY_REQUEST' not in self.stream.pending:
-                    self.stream.pending.pop('ACTIVITY_DURATION', None)
             if msg.turn == self.turn and msg.kind in ('ASSESSMENT', 'END'):
                 self.last_model_response = time.time()
             if msg.kind == 'END' and msg.turn == self.turn and self.assessed_turn != msg.turn:
@@ -449,6 +447,8 @@ class LiveSession:
                     transport.current = self.permitted
                     transport.initial_sprint = self.stream.latest[self.stream.sprint_kind]
                     transport.resume_handle = used_handle = resume_handle
+                    if failures:
+                        transport.initial_reason = 'recovery'
                 await asyncio.wait_for(transport.connect(self.instructions), 12)
                 if self.stream.generation != generation:
                     return
@@ -550,8 +550,9 @@ class LiveSession:
 
     async def _wait_for_observation(self, generation):
         wake = self.wake
+        trigger = 'OBSERVATION' if self.streaming else 'ACTIVITY_DURATION'
         while (self.stream.generation == generation and
-               (self.block_reason or 'ACTIVITY_DURATION' not in self.stream.pending)):
+               (self.block_reason or trigger not in self.stream.pending)):
             await wake.wait()
             if self.stream.generation != generation:
                 return

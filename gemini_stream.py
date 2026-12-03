@@ -75,6 +75,29 @@ class Generation:
     output_finished: bool = False
 
 
+@dataclass
+class AssessmentSchedule:
+    event: object
+    started: float
+    reason: str
+    first_video: float | None = None
+    asked_at: float | None = None
+    accepted_at: float | None = None
+    manual: str | None = None
+    manual_at: float | None = None
+    confirmation_at: float | None = None
+
+    def next(self, interval):
+        if self.manual is not None:
+            return self.manual_at, 'manual'
+        if self.confirmation_at is not None:
+            return self.confirmation_at, 'confirmation'
+        previous = max(self.asked_at or 0, self.accepted_at or 0)
+        if previous:
+            return previous + interval, 'overdue'
+        return (self.first_video or self.started) + .85, self.reason
+
+
 def tagged_jpeg(data, code, quality):
     from PIL import Image, ImageDraw, ImageFont
 
@@ -115,8 +138,10 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         self.preamble_dirty = False
         self.foreground_stamp = None
         self.changes_pending = False
-        self.latest_frame = self.pending_frame = self.pending_request = None
-        self.commentary_request = None
+        self.latest_frame = self.pending_frame = None
+        self.schedule = None
+        self.fallback_interval = number(config, 'live_analysis_seconds', 8, 2, 120)
+        self.initial_reason = 'sprint_start'
         self.last_image = 0.
         self.generation = None
         self.last_server_at = self.last_accepted_at = None
@@ -157,18 +182,19 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             if self.sprint_context != event.data:
                 self.sprint_context = event.data
                 self.preamble_dirty = True
+                self.initial_reason = 'sprint_context'
         else:
             self.foreground_stamp = event.stamp
             if kind == 'SCREEN_FRAME':
                 self.pending_frame = self.latest_frame = event if self.allow_images and event.data is not None else None
-            elif kind == 'COMMENTARY_REQUEST':
-                self.commentary_request = event.data
-            elif kind == 'ACTIVITY_DURATION':
-                requested = self.commentary_request
-                if requested is None and self.pending_request and self.pending_request[0].stamp == event.stamp:
-                    requested = self.pending_request[1]
-                self.pending_request = event, requested
-                self.commentary_request = None
+            elif kind == 'OBSERVATION':
+                _, trigger = event.data
+                reason = trigger if self.initial_reason == 'scene_change' else self.initial_reason
+                self.schedule = AssessmentSchedule(event, time.monotonic(), reason)
+                self.initial_reason = 'scene_change'
+            elif kind == 'COMMENTARY_REQUEST' and self.schedule:
+                self.schedule.manual = event.data
+                self.schedule.manual_at = time.monotonic()
             else:
                 self.context_values[kind] = event.data
                 self.changes_pending = True
@@ -176,8 +202,8 @@ class Gemini4LiveTransport(GeminiLiveTransport):
 
     async def interrupt(self):
         self.foreground_stamp = None
-        self.pending_frame = self.latest_frame = self.pending_request = None
-        self.commentary_request = None
+        self.pending_frame = self.latest_frame = None
+        self.schedule = None
         self.context_values.clear()
         # Retain only bounded references so delayed calls can be counted and rejected.
         self.changes_pending = False
@@ -202,14 +228,27 @@ class Gemini4LiveTransport(GeminiLiveTransport):
                     await self._write({'contextUpdate': {'systemInstruction': preamble}})
                     continue
                 now = time.monotonic()
-                video_due = now >= self.last_image + 1
-                if self.pending_request and self.generation is None:
-                    event, requested = self.pending_request
-                    frame = self.fresh_frame(now, event.stamp)
-                    if not frame or video_due:
-                        self.pending_request = None
-                        await self.explicit(event, requested, frame)
+                image_ready = self.last_image + 1
+                video_due = now >= image_ready
+                deadlines = []
+                schedule = self.schedule
+                if schedule and schedule.event.stamp == stamp and self.generation is None:
+                    deadline, reason = schedule.next(self.fallback_interval)
+                    first_video_due = (self.pending_frame is not None and schedule.first_video is None
+                                       and reason not in ('manual', 'confirmation'))
+                    frame = self.fresh_frame(now, stamp)
+                    ready = max(deadline, image_ready) if frame else deadline
+                    if not first_video_due and now >= ready:
+                        requested = schedule.manual
+                        schedule.manual = schedule.manual_at = None
+                        if reason == 'confirmation':
+                            schedule.confirmation_at = None
+                        schedule.asked_at = now
+                        self.protocol_event('assessment_dispatch', reason=reason, delay=round(now-deadline, 4))
+                        await self.explicit(schedule.event, requested, frame)
                         continue
+                    if not first_video_due:
+                        deadlines.append(ready)
                 if self.changes_pending and self.generation is None:
                     self.changes_pending = False
                     await self._write(client_content(self.metadata(stamp), complete=False))
@@ -219,9 +258,11 @@ class Gemini4LiveTransport(GeminiLiveTransport):
                     if 0 <= now - event.data.captured_at <= self.age_limit:
                         await self.video(event)
                     continue
-                if self.pending_frame is not None or self.pending_request and self.generation is None:
+                if self.pending_frame is not None:
+                    deadlines.append(image_ready)
+                if deadlines:
                     try:
-                        await asyncio.wait_for(self.wake_writer.wait(), max(.01, self.last_image + 1 - now))
+                        await asyncio.wait_for(self.wake_writer.wait(), max(.01, min(deadlines) - now))
                     except asyncio.TimeoutError:
                         pass
                     continue
@@ -291,6 +332,8 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             self.observations.popitem(last=False)
         await self._write({'realtimeInput': {'video': jpeg_blob(data)}}, trace=binding.trace)
         self.record_image(len(data), binding, 'video')
+        if self.schedule and self.schedule.event.stamp == binding.stamp and self.schedule.first_video is None:
+            self.schedule.first_video = self.last_image
 
     async def explicit(self, event, requested, frame):
         if not self.current(event.stamp):
@@ -303,7 +346,8 @@ class Gemini4LiveTransport(GeminiLiveTransport):
         self.protocol_event('explicit_generation_start')
         data = self.metadata(event.stamp)
         data.update(request_ref=ref, requested_commentary=requested)
-        data['context_updates']['ACTIVITY_DURATION'] = event.data
+        age = time.monotonic() - self.schedule.started if self.schedule and self.schedule.event == event else 0
+        data['context_updates']['ACTIVITY_DURATION'] = event.data[0] + max(0, int(age))
         self.changes_pending = False
         await self._write(client_content(data, frame.data.data if frame else None, complete=True), trace=binding.trace)
         if frame:
@@ -467,8 +511,8 @@ class Gemini4LiveTransport(GeminiLiveTransport):
             if binding.trace:
                 binding.trace.assessment('classifications_failed', category='invalid_assessment')
             return self.rejection('invalid_assessment_schema')
-        if binding.source == 'video' and self.pending_request and self.pending_request[1] is None:
-            self.pending_request = None
+        if self.schedule and self.schedule.event.stamp == binding.stamp:
+            self.schedule.accepted_at = now
         generation.assessment = binding
         generation.progress = self.last_accepted_at = now
         self.protocol_event('assessment_accepted', source=binding.source)

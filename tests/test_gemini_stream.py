@@ -11,7 +11,7 @@ from PIL import Image
 
 from activity_context import Frame
 from gemini_live import REPORT, live_transport
-from gemini_stream import Observation, Phase
+from gemini_stream import AssessmentSchedule, Observation, Phase
 from live_session import GenerationStalled, LiveSession
 from context_stream import Stamp
 from test_gemini_live import ASSESSMENT
@@ -35,6 +35,17 @@ def facts(title):
 
 
 class StreamingTests(unittest.IsolatedAsyncioTestCase):
+    def test_scene_grace_and_urgent_requests_use_independent_deadlines(self):
+        schedule = AssessmentSchedule(object(), 100, 'foreground_change', first_video=101)
+        self.assertEqual(schedule.next(8), (101.85, 'foreground_change'))
+        schedule.accepted_at = 102
+        self.assertEqual(schedule.next(8), (110, 'overdue'))
+        schedule.confirmation_at = 104
+        schedule.manual, schedule.manual_at = 'NEXT_STEP', 103
+        self.assertEqual(schedule.next(8), (103, 'manual'))
+        schedule.manual = None
+        self.assertEqual(schedule.next(8), (104, 'confirmation'))
+
     async def test_duplicate_calls_acknowledge_without_extending_generation(self):
         transport = live_transport(CONFIG)
         stamp = Stamp('sprint', 1, 2)

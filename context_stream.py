@@ -64,7 +64,7 @@ class ContextStream:
 
     def event(self, kind, data=None):
         self.sequence += 1
-        recording = self.profiler.active if self.profiler and kind in ('SCREEN_FRAME', 'ACTIVITY_DURATION') else None
+        recording = self.profiler.active if self.profiler and kind in ('SCREEN_FRAME', 'ACTIVITY_DURATION', 'OBSERVATION') else None
         return ContextEvent(kind, time.time(), self.stamp, data, self.sequence,
                             clock() if recording else None, recording.id if recording else None)
 
@@ -95,12 +95,15 @@ class ContextStream:
             'USER_APPS_CHANGED': facts['user_apps'],
             'SCREEN_FRAME': frame,
         }
-        if self.window_key != window_key or self.latest.get('BROWSER_CONTEXT_CHANGED') != values['BROWSER_CONTEXT_CHANGED']:
+        foreground_changed = self.window_key != window_key
+        browser_changed = self.latest.get('BROWSER_CONTEXT_CHANGED') != values['BROWSER_CONTEXT_CHANGED']
+        new_scene = foreground_changed or browser_changed
+        if new_scene:
             self.window_key = window_key
             self.advance()
             self._discard_frame(keep=frame)
             self.pending.clear()
-            self.last_duration = now if self.streaming and (frame is not None or waiting_for_frame) else None
+            self.last_duration = None
             self.put(self.sprint_kind, self.latest[self.sprint_kind])
             # Explicitly clear old optional sources in the server's conversational context.
             changed = values
@@ -108,12 +111,20 @@ class ContextStream:
             changed = {k: v for k, v in values.items() if self.latest.get(k) != v}
         for kind, data in changed.items():
             self.put(kind, data)
+        if self.streaming:
+            if new_scene or 'OBSERVATION' not in self.latest:
+                self.put('RECENT_ACTIVITY', {
+                    key: facts[key] for key in ('recent_switches', 'recent_classifications', 'distraction_score', 'recent_warnings')
+                    if key in facts
+                })
+                self.put('OBSERVATION', (facts['activity_seconds'], 'foreground_change' if foreground_changed else 'browser_change'))
+            return bool(self.pending)
         turn_pending = 'ACTIVITY_DURATION' in self.pending
         if turn_pending:
             self.pending.move_to_end('ACTIVITY_DURATION')
         # Give the first capture a short head start. Metadata alone is still
         # enough to start a turn when there is no image or capture times out.
-        new_frame = not self.streaming and frame is not None and 'SCREEN_FRAME' in changed
+        new_frame = frame is not None and 'SCREEN_FRAME' in changed
         text_due = self.last_duration is None or now - self.last_duration >= interval
         if (turn_pending and changed) or (not turn_pending and (new_frame or text_due and not waiting_for_frame)):
             self.last_duration = now
