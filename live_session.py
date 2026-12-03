@@ -539,14 +539,12 @@ class LiveSession:
                     self.frames += transport.completed_frames
                     self.last_frame_sent = transport.last_frame_at or self.last_frame_sent
                     self.native = None
-                for worker in workers:
-                    worker.cancel()
-                await asyncio.gather(*workers, return_exceptions=True)
-                if transport is not None:
-                    try:
-                        await asyncio.wait_for(transport.close(), 2)
-                    except Exception as err:
-                        LOG.debug('Gemini Live connection cleanup: %s', live_error(err))
+                cleanup = asyncio.create_task(self._cleanup_transport(transport, workers))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await cleanup
+                    raise
             if attempt_started is not None and time.monotonic() - attempt_started >= 60:
                 failures = 0
             failures += 1
@@ -558,6 +556,16 @@ class LiveSession:
                                 else min(30, 2 ** min(5, failures - 1)))
             if defer_until_observation:
                 await self._wait_for_observation(generation)
+
+    async def _cleanup_transport(self, transport, workers):
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        if transport is not None:
+            try:
+                await asyncio.wait_for(transport.close(), 2)
+            except Exception as err:
+                LOG.debug('Gemini Live connection cleanup: %s', live_error(err))
 
     async def _wait_for_observation(self, generation):
         wake = self.wake

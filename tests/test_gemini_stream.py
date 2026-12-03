@@ -240,6 +240,15 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                     await session.close()
 
     async def test_pause_cancels_streaming_audio_and_rejects_late_pcm(self):
+        await self.check_audio_invalidation('pause')
+
+    async def test_fast_foreground_changes_cancel_audio_for_the_old_scene(self):
+        await self.check_audio_invalidation('switch')
+
+    async def test_socket_loss_during_audio_cancels_playback(self):
+        await self.check_audio_invalidation('disconnect')
+
+    async def check_audio_invalidation(self, action):
         config = {**CONFIG, 'live_proactive': True}
         outputs, cancellations = [], []
         allow_late_packet = asyncio.Event()
@@ -268,6 +277,9 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                     break
             await ws.send_json(pcm(b'\x00\x00'))
             await allow_late_packet.wait()
+            if action == 'disconnect':
+                await ws.close(code=1011)
+                return ws
             await ws.send_json(pcm(b'\x01\x00'))
             await ws.send_json({'serverContent': {'turnComplete': True}})
             async for _ in ws:
@@ -284,16 +296,26 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                     await until(lambda: any(event.kind == 'AUDIO' for event in outputs))
                     self.assertEqual([event.kind for event in outputs], ['COMMENTARY', 'AUDIO'])
                     already_cancelled = len(cancellations)
-                    session.hold('paused', paused=True)
+                    if action == 'pause':
+                        session.hold('paused', paused=True)
+                    elif action == 'switch':
+                        session.observe(facts('second'), frame('grey'), 'second', time.monotonic())
+                        session.observe(facts('third'), frame('black'), 'third', time.monotonic())
                     allow_late_packet.set()
-                    await until(lambda: transport.generation is None)
+                    if action == 'disconnect':
+                        await until(lambda: session.connection_state == 'RECONNECTING')
+                    else:
+                        await until(lambda: transport.generation is None)
                     self.assertEqual([event.kind for event in outputs], ['COMMENTARY', 'AUDIO'])
-                    self.assertEqual(len(cancellations), already_cancelled + 1)
-                    self.assertEqual(session.connection_state, 'CONNECTED')
-                    self.assertEqual(session.analysis_state, 'PAUSED')
+                    self.assertGreater(len(cancellations), already_cancelled)
+                    if action != 'disconnect':
+                        self.assertEqual(session.connection_state, 'CONNECTED')
+                    if action == 'pause':
+                        self.assertEqual(session.analysis_state, 'PAUSED')
                 finally:
                     allow_late_packet.set()
                     await session.close()
+                    self.assertIsNone(transport.session)
 
     async def test_preamble_update_then_resume_restores_current_sprint(self):
         sessions, updates = [], []

@@ -198,6 +198,28 @@ assessments compared with 2/2. Both runs exceed the scene P50 and capture P95
 targets. The upper tail, accuracy, and return traffic leave the candidate
 experimental. The stable Gemini 3.8 path remains the production choice.
 
+## Targeted validation
+
+- In the same-window replay, all six content changes received a correct
+  assessment using one foreground handle and title. Scene-change P50 and P95
+  were 4.06 and 7.22 seconds. The provider required recovery during this test.
+- On the actual Windows desktop, Gemini read three distinct six-digit numbers
+  visible only in the synthetic Notepad, IntelliJ LightEdit, and Chrome
+  windows. The session sent 13 images and recovered from one interruption.
+  The manually requested `NEXT_STEP` streamed through the default SDL device.
+- In the separate video probe, four silent `BLOCKING` and four `NON_BLOCKING`
+  `SILENT` turns each reached terminal with zero PCM. The `WHEN_IDLE` voice
+  trial placed 29 PCM chunks after the originating tool generation's terminal
+  event. This ordering would make the current voice association ambiguous.
+  The probe with `proactiveAudio=false` produced no `setupComplete`.
+  The candidate therefore keeps `BLOCKING` and AUDIO.
+  [Gemini Live function scheduling](https://aistudio.google.com/docs/live-api/tools)
+- Local protocol regression tests cover fast foreground transitions, pause,
+  late PCM, cancelled tools, and disconnection during playback. Stopping the
+  sprint during the recovery test initially leaked a client session. Shutdown
+  now shields transport cleanup from sprint cancellation and the test asserts
+  that the client session is closed.
+
 ## References
 
 - [Live overview](https://aistudio.google.com/docs/live-api)
