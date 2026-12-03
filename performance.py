@@ -59,7 +59,7 @@ CONFIG_DEFAULTS = {
     'live_analysis_seconds': 8, 'activity_send_remote_images': False, 'live_proactive': False,
     'audio_frequency': 48000, 'audio_buffer': 2048, 'alarm_voice_delay_ms': 300,
     'focus_audio': True, 'live_volume': .55,
-    'gemini_live_trigger_tokens': 16384, 'gemini_live_target_tokens': 8192,
+    'gemini_live_trigger_tokens': 16384, 'gemini_live_target_tokens': 8192, 'live_video_refresh_seconds': 8,
 }
 CAPTURE_REASONS = frozenset({
     'blank_frame', 'foreground_changed', 'protected_window', 'invalid_dimensions', 'capture_failed',

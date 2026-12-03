@@ -17,7 +17,7 @@ from activity_context import CAPTURE_LIMITS, validate_context_settings
 from activity_protocol import PROMPT_LIMITS, validate_prompts
 from audio_import import save_clip
 from config_store import DEFAULT_PORT, SECRET_KEYS, VERSION, defaults, load_config, public_config, save_config
-from gemini_live import COMPRESSION_MAX, COMPRESSION_MIN, MODELS, VOICES, GeminiLiveTransport, validate_preferences
+from gemini_live import COMPRESSION_MAX, COMPRESSION_MIN, MODELS, VOICES, live_transport, validate_preferences
 from live_session import LiveSession
 from sprints import SPRINT_TEXT_LIMITS
 from startup_manager import StartupTask
@@ -504,7 +504,7 @@ async def probe_gemini_live(config, through):
     stages = {name: {'status': 'skipped'} for name in ('connection', 'classification', 'audio')}
     def factory():
         nonlocal transport
-        transport = GeminiLiveTransport(config)
+        transport = live_transport(config)
         return transport
 
     session = LiveSession(config, lambda message: None, lambda: None, factory)

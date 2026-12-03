@@ -70,6 +70,9 @@ class Acquisition:
         self.apps = []
         self.allowed_apps = set(items(config, 'context_allowed_apps'))
         self.capture_backoff = 1
+        refresh = config.get('live_video_refresh_seconds', 8)
+        self.video_refresh = refresh if (config.get('gemini_live_model') == 'gemini-4-live'
+                                         and type(refresh) is int and 1 <= refresh <= 120) else None
         self.active = False
 
     @property
@@ -228,7 +231,9 @@ class Acquisition:
                         recording.latency('deduplication', started, clock(), scope)
                         if not distinct:
                             recording.tally('frames_deduplicated', scope=scope)
-                    if distinct:
+                    refresh_due = (self.video_refresh is not None and self.context.frame is not None
+                                   and frame.captured_at - self.context.frame.captured_at >= self.video_refresh)
+                    if distinct or refresh_due:
                         self.context.frame = frame
                         self.capture_backoff = 1
                         self.next_capture = now + self.interval
@@ -236,6 +241,8 @@ class Acquisition:
                         self.capture_skip = 'unchanged'
                         self.capture_backoff = min(4, self.capture_backoff * 2)
                         self.next_capture = now + self.adaptive_interval
+                        if self.video_refresh:
+                            self.next_capture = min(self.next_capture, self.context.frame.captured_at + self.video_refresh)
                 else:
                     self.context.frame = None
                     self.capture_backoff = 1

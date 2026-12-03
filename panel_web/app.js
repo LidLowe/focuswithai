@@ -1039,6 +1039,7 @@ PAGES.live = {
         ${S.compressionLimits ? contextNumber('Порог сжатия контекста, токены', 'gemini_live_trigger_tokens', S.compressionLimits.min, S.compressionLimits.max)
           + contextNumber('Размер после сжатия, токены', 'gemini_live_target_tokens', S.compressionLimits.min, S.compressionLimits.max) : ''}
         ${contextNumber('Интервал анализа, с', 'live_analysis_seconds', 2, 120)}
+        ${eff('gemini_live_model') === 'gemini-4-live' ? contextNumber('Обновление статичного видео, с', 'live_video_refresh_seconds', 1, 120) : ''}
         ${contextNumber('Громкость Live Audio', 'live_volume', 0, 1, .05)}
         ${contextFlag('Инициативные комментарии', 'live_proactive')}
         ${row(PROMPT_LABELS.activity_classification_prompt,

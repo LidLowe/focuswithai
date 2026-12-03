@@ -21,6 +21,10 @@ class LiveProtocolError(ConnectionError):
     """Safe protocol diagnostic. Never includes a response body."""
 
 
+class LiveGoAway(LiveProtocolError):
+    """The provider requested a fresh connection."""
+
+
 class LivePolicyClose(LiveProtocolError):
     """A policy close after setup. Reconnect only when there is context to send."""
 
@@ -51,6 +55,9 @@ class Output:
     data: object
     response_id: str = ''
     profile: TurnTrace | None = None
+    started_at: float | None = None
+    requested: str | None = None
+    source: str = "explicit"
 
 
 class LiveTransport(ABC):
@@ -76,7 +83,9 @@ class LiveTransport(ABC):
 class LiveSession:
     def __init__(self, config, on_output, cancel_audio, factory, *, observation_current=None, profiler=None, refresh_visual=None):
         self.profiler = profiler
-        self.stream = ContextStream(profiler)
+        self.streaming = config.get('gemini_live_model') == 'gemini-4-live'
+        self.stream = ContextStream(profiler, streaming=self.streaming)
+        self.native = None
         self.factory = factory
         self.refresh_visual = refresh_visual
         self.observation_current = observation_current
@@ -104,7 +113,7 @@ class LiveSession:
         self.sent = self.frames = self.reconnects = 0
         self.last_frame_sent = None
         self.error = self.connected = self.tokens = self.latency = None
-        self.last_success = self.last_model_response = None
+        self.last_success = self.last_model_response = self.last_assessment_source = None
         self.classifications = 0
         self.profile_previous_classification = None
         self.reset_output()
@@ -195,6 +204,9 @@ class LiveSession:
         return True
 
     async def _send(self, transport, generation, wake):
+        if getattr(transport, 'streaming', False):
+            await self._send_stream(transport, generation, wake)
+            return
         while self.stream.generation == generation:
             await wake.wait()
             if self.stream.generation != generation:
@@ -221,6 +233,25 @@ class LiveSession:
             ), 'передача наблюдения')
             if 'ACTIVITY_DURATION' in self.stream.pending:
                 wake.set()
+
+    def permitted(self, stamp):
+        return (not self.block_reason and stamp == self.stream.stamp
+                and (not self.observation_current or self.observation_current(stamp)))
+
+    async def _send_stream(self, transport, generation, wake):
+        while self.stream.generation == generation:
+            await wake.wait()
+            wake.clear()
+            if self.interrupted:
+                self.interrupted = False
+                await transport.interrupt()
+            while self.stream.generation == generation and not self.block_reason and self.stream.pending:
+                _, event = self.stream.pending.popitem(last=False)
+                if not self.permitted(event.stamp):
+                    self.hold('window_changed_before_send')
+                    break
+                await transport.send(event)
+                self.sent += 1
 
     async def _refresh_frame(self, transport):
         needs_frame = getattr(transport, 'needs_visual_refresh', None)
@@ -309,6 +340,11 @@ class LiveSession:
             await asyncio.sleep(1)
             if self.stream.generation != generation:
                 return
+            if getattr(transport, 'streaming', False):
+                if transport.turn_started and time.monotonic() - transport.turn_started > self.response_timeout:
+                    self._profile_timeout('assessment_timeout')
+                    raise LiveProtocolError('Gemini 4 Live не завершил генерацию до истечения тайм-аута.')
+                continue
             if self.assessment_due and time.monotonic() >= self.assessment_due:
                 self._profile_timeout('assessment_timeout')
                 trace = getattr(transport, 'profile_turn', None)
@@ -317,6 +353,7 @@ class LiveSession:
                 raise LiveProtocolError('Gemini не вернул классификацию до истечения тайм-аута.')
 
     async def _receive(self, transport, generation):
+        streaming = getattr(transport, 'streaming', False)
         while self.stream.generation == generation:
             msg = await transport.receive()
             if self.stream.generation != generation:
@@ -328,6 +365,13 @@ class LiveSession:
                         msg.profile.assessment('classifications_stale')
                     LOG.debug('Gemini Live discarded %s for an obsolete observation', msg.kind)
                 continue
+            if streaming and msg.kind == 'ASSESSMENT':
+                self.turn = msg.turn
+                self.requested = msg.requested
+                self.sent_at = msg.started_at if msg.started_at is not None else time.monotonic()
+                self.stream.last_duration = self.stream.last_seen
+                if 'COMMENTARY_REQUEST' not in self.stream.pending:
+                    self.stream.pending.pop('ACTIVITY_DURATION', None)
             if msg.turn == self.turn and msg.kind in ('ASSESSMENT', 'END'):
                 self.last_model_response = time.time()
             if msg.kind == 'END' and msg.turn == self.turn and self.assessed_turn != msg.turn:
@@ -361,6 +405,7 @@ class LiveSession:
                     self.profile_previous_classification = key, accepted
                 self.previous_label, self.label = self.label, self.result.classification
                 self.assessed_turn = msg.turn
+                self.last_assessment_source = msg.source
                 self.assessment_due = None
                 self.finished_at = max(time.monotonic(), math.nextafter(self.finished_at, math.inf))
                 self.latency = round((self.finished_at - self.sent_at) * 1000)
@@ -378,15 +423,25 @@ class LiveSession:
         if previous:
             await asyncio.shield(asyncio.gather(*previous, return_exceptions=True))
         failures = policy_failures = 0
+        resume_handle = None
         while self.stream.generation == generation:
             transport = None
             workers = []
             attempt_started = None
             defer_until_observation = False
+            retry_fresh = False
+            go_away = False
+            streaming = False
+            used_handle = None
             try:
                 self.connection_state = 'RECONNECTING' if failures else 'CONNECTING'
                 transport = self.factory()
                 self.model = getattr(transport, 'model', self.model)
+                streaming = getattr(transport, 'streaming', False)
+                if streaming:
+                    transport.current = self.permitted
+                    transport.initial_sprint = self.stream.latest[self.stream.sprint_kind]
+                    transport.resume_handle = used_handle = resume_handle
                 await asyncio.wait_for(transport.connect(self.instructions), 12)
                 if self.stream.generation != generation:
                     return
@@ -394,9 +449,15 @@ class LiveSession:
                 self.connection_state, self.error = 'CONNECTED', None
                 attempt_started = self.connected
                 self.assessed_turn = None
+                if streaming:
+                    self.native = transport
+                    if used_handle and self.profiler and self.profiler.active:
+                        self.profiler.active.tally('resumption_setup_ok')
                 workers = [asyncio.create_task(self._send(transport, generation, self.wake)),
                            asyncio.create_task(self._receive(transport, generation)),
                            asyncio.create_task(self._watch_assessment(generation, transport))]
+                if streaming:
+                    workers += [asyncio.create_task(transport.writer()), asyncio.create_task(transport.reader())]
                 done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
                 for worker in done:
                     worker.result()
@@ -417,7 +478,13 @@ class LiveSession:
                     trace = getattr(transport, 'profile_turn', None)
                     if trace and trace.sent is not None and trace.scope['turn_id'] == self.turn:
                         trace.assessment('classifications_failed', category='turn_failed')
-                fatal = isinstance(err, LiveSetupError)
+                go_away = isinstance(err, LiveGoAway)
+                retry_fresh = bool(streaming and used_handle and not transport.setup_complete)
+                if streaming:
+                    resume_handle = None if retry_fresh else transport.resume_handle
+                    if retry_fresh and recording:
+                        recording.tally('resumption_setup_failed')
+                fatal = isinstance(err, LiveSetupError) and not retry_fresh
                 diagnostic = live_error(err)
                 if isinstance(err, LivePolicyClose):
                     defer_until_observation = True
@@ -442,9 +509,13 @@ class LiveSession:
                 self.reset_output()
                 if fatal:
                     return
-                self.stream.replay()
+                self.stream.replay(include_frame=not streaming)
                 self.wake.set()
             finally:
+                if streaming and self.native is transport:
+                    self.frames += transport.completed_frames
+                    self.last_frame_sent = transport.last_frame_at or self.last_frame_sent
+                    self.native = None
                 for worker in workers:
                     worker.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
@@ -460,7 +531,8 @@ class LiveSession:
             recording = self.profiler.active if self.profiler else None
             if recording:
                 recording.tally('reconnects', scope=recording.scope(self.stream.stamp))
-            await asyncio.sleep(min(30, 2 ** min(5, failures - 1)))
+            await asyncio.sleep(0 if retry_fresh or go_away
+                                else min(30, 2 ** min(5, failures - 1)))
             if defer_until_observation:
                 await self._wait_for_observation(generation)
 
@@ -481,9 +553,12 @@ class LiveSession:
         await asyncio.gather(*self.closing, return_exceptions=True)
 
     def diagnostics(self):
+        native = self.native
         return dict(model=self.model, connection_state=self.connection_state, analysis_state=self.analysis_state,
-                    block_reason=self.block_reason, events=self.sent, frames=self.frames,
-                    last_frame_sent=self.last_frame_sent, classifications=self.classifications,
+                    block_reason=self.block_reason, events=self.sent, frames=self.frames + (native.completed_frames if native else 0),
+                    last_frame_sent=(native.last_frame_at if native else None) or self.last_frame_sent,
+                    assessment_sources=native.assessment_sources.copy() if native else None,
+                    last_assessment_source=self.last_assessment_source, classifications=self.classifications,
                     last_model_response=self.last_model_response,
                     connected_seconds=int(time.monotonic() - self.connected) if self.connected else 0,
                     latency_ms=self.latency, last_success=self.last_success, reconnects=self.reconnects, tokens=self.tokens, error=self.error,

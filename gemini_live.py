@@ -23,16 +23,19 @@ ENDPOINT = (
     'wss://generativelanguage.googleapis.com/ws/'
     'google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent'
 )
+STREAMING_MODEL = 'gemini-4-live'
 MODELS = {
     'gemini-3.8-live': 'Gemini 3.8 Live',
     'gemini-3.8-live-extended-thinking': 'Gemini 3.8 Live Extended Thinking',
+    STREAMING_MODEL: 'Gemini 4 Live · streaming',
 }
 COMPRESSION_MIN = 4096
 COMPRESSION_MAX = 126976  # Leave room in the 131072-token model window for the next turn.
 VOICES = {'Charon': 'Charon', 'Orus': 'Orus', 'Kore': 'Kore', 'Puck': 'Puck', 'Fenrir': 'Fenrir'}
 DEFAULTS = {'gemini_live_model': next(iter(MODELS)), 'gemini_live_voice': 'Charon',
             'gemini_live_prompt': '', 'google_assistant_api_key': '',
-            'gemini_live_trigger_tokens': 16384, 'gemini_live_target_tokens': 8192}
+            'gemini_live_trigger_tokens': 16384, 'gemini_live_target_tokens': 8192,
+            'live_video_refresh_seconds': 8}
 
 
 def compression_options(config):
@@ -51,6 +54,9 @@ def context_tokens(text):
 
 def validate_preferences(config):
     compression_options(config)
+    refresh = config.get('live_video_refresh_seconds', DEFAULTS['live_video_refresh_seconds'])
+    if type(refresh) is not int or not 1 <= refresh <= 120:
+        raise LiveSetupError('Интервал обновления видео должен быть целым числом от 1 до 120 секунд.')
     model = config.get('gemini_live_model', DEFAULTS['gemini_live_model'])
     if not isinstance(model, str) or model not in MODELS:
         raise LiveSetupError('Выбери поддерживаемую модель Gemini Live.')
@@ -122,7 +128,8 @@ class GeminiLiveTransport(LiveTransport):
         self.instruction_budget = self.sprint_budget = 0
 
     async def connect(self, instructions):
-        self.instruction_budget = context_tokens(instructions + REPORT_INSTRUCTIONS)
+        setup = self.build_setup(instructions)
+        self.instruction_budget = context_tokens(setup['systemInstruction']['parts'][0]['text'])
         self.check_budget(0)
         self.session = aiohttp.ClientSession(trust_env=False)
         # Keep credentials out of the WebSocket URL and diagnostics.
@@ -134,13 +141,20 @@ class GeminiLiveTransport(LiveTransport):
                 raise LiveSetupError(f'Gemini отклонил подключение (HTTP {error.status}). Проверь ключ и доступ к модели.') from None
             raise LiveProtocolError(f'WebSocket handshake отклонён (HTTP {error.status}).') from None
         LOG.info('Gemini Live WebSocket handshake succeeded')
+        await self._send_json({'setup': setup})
+        if 'setupComplete' not in await self._message():
+            raise LiveProtocolError('Gemini не прислал setupComplete после handshake.')
+        self.setup_complete = True
+        LOG.info('Gemini Live setupComplete received (model=%s)', self.model)
+
+    def build_setup(self, instructions):
         generation_config = {
             'responseModalities': ['AUDIO'],
             'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': self.voice}}},
         }
         if self.extended:
             generation_config['thinkingConfig'] = {'thinkingLevel': 'LOW'}
-        await self._send_json({'setup': {
+        return {
             'model': 'models/' + self.model,
             'generationConfig': generation_config,
             'systemInstruction': {'parts': [{'text': f'{instructions}\n\n{REPORT_INSTRUCTIONS}'}]},
@@ -152,11 +166,7 @@ class GeminiLiveTransport(LiveTransport):
                 'parametersJsonSchema': REPORT_PARAMETERS,
                 'behavior': 'NON_BLOCKING' if self.extended else 'BLOCKING',
             }]}],
-        }})
-        if 'setupComplete' not in await self._message():
-            raise LiveProtocolError('Gemini не прислал setupComplete после handshake.')
-        self.setup_complete = True
-        LOG.info('Gemini Live setupComplete received (model=%s)', self.model)
+        }
 
     def check_budget(self, observation_budget):
         # Reserve space for the tool envelope and an FHD frame independently of JPEG byte size.
@@ -516,3 +526,10 @@ class GeminiLiveTransport(LiveTransport):
             if self.session:
                 await self.session.close()
                 self.session = self.socket = None
+
+
+def live_transport(config, *, profiler=None):
+    if config.get('gemini_live_model') == STREAMING_MODEL:
+        from gemini_stream import Gemini4LiveTransport
+        return Gemini4LiveTransport(config, profiler=profiler)
+    return GeminiLiveTransport(config, profiler=profiler)

@@ -5,7 +5,7 @@ import time
 from activity_context import clean, sprint_context
 from commentary import CommentaryGate
 from live_audio import LiveAudio
-from gemini_live import DEFAULTS, GeminiLiveTransport
+from gemini_live import DEFAULTS, live_transport
 from live_session import LiveSession, number
 from voicepack import Event
 
@@ -23,7 +23,7 @@ class LiveFocus:
         self.audio = LiveAudio(notifier.player, volume)
         profiler = getattr(owner, 'profiler', None)
         self.session = LiveSession({**DEFAULTS, **config}, self.output, self.audio.cancel,
-                                   transport_factory or (lambda: GeminiLiveTransport(config, profiler=profiler)),
+                                   transport_factory or (lambda: live_transport(config, profiler=profiler)),
                                    observation_current=self.current, profiler=profiler,
                                    refresh_visual=self.refresh_visual)
         self.gate = CommentaryGate(config, number(config, 'focus_cooldown_seconds', 45, 15, 300))

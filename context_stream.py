@@ -26,8 +26,9 @@ class ContextEvent:
 
 class ContextStream:
     """At most one pending value per source, including a single latest JPEG."""
-    def __init__(self, profiler=None):
+    def __init__(self, profiler=None, *, streaming=False):
         self.profiler = profiler
+        self.streaming = streaming
         self.pending = OrderedDict()
         self.generation = 0
         self.sequence = 0
@@ -99,7 +100,7 @@ class ContextStream:
             self.advance()
             self._discard_frame(keep=frame)
             self.pending.clear()
-            self.last_duration = None
+            self.last_duration = now if self.streaming and (frame is not None or waiting_for_frame) else None
             self.put(self.sprint_kind, self.latest[self.sprint_kind])
             # Explicitly clear old optional sources in the server's conversational context.
             changed = values
@@ -112,7 +113,7 @@ class ContextStream:
             self.pending.move_to_end('ACTIVITY_DURATION')
         # Give the first capture a short head start. Metadata alone is still
         # enough to start a turn when there is no image or capture times out.
-        new_frame = frame is not None and 'SCREEN_FRAME' in changed
+        new_frame = not self.streaming and frame is not None and 'SCREEN_FRAME' in changed
         text_due = self.last_duration is None or now - self.last_duration >= interval
         if (turn_pending and changed) or (not turn_pending and (new_frame or text_due and not waiting_for_frame)):
             self.last_duration = now
@@ -124,9 +125,11 @@ class ContextStream:
             self.pending.move_to_end('ACTIVITY_DURATION')
         return bool(self.pending)
 
-    def replay(self):
+    def replay(self, *, include_frame=True):
         # Reconnect with current values only. Never replay old audio or corrections as commands.
         self.pending.clear()
+        if not include_frame:
+            self.latest.pop('SCREEN_FRAME', None)
         for kind, data in self.latest.copy().items():
             if kind != 'ACTIVITY_DURATION':
                 self.put(kind, data)

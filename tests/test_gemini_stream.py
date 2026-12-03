@@ -1,0 +1,141 @@
+import asyncio
+import io
+import time
+import unittest
+from unittest.mock import patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from PIL import Image
+
+from activity_context import Frame
+from gemini_live import REPORT, live_transport
+from live_session import LiveSession
+from test_gemini_live import ASSESSMENT
+from test_live_session import until
+
+
+CONFIG = {'gemini_live_model': 'gemini-4-live', 'activity_allow_remote': True,
+          'activity_send_remote_images': True, 'google_assistant_api_key': 'fixture',
+          'live_analysis_seconds': 10}
+
+
+def frame(colour):
+    raw = io.BytesIO()
+    Image.new('RGB', (640, 480), colour).save(raw, 'JPEG')
+    return Frame(raw.getvalue(), colour.encode(), 640, 480, time.monotonic())
+
+
+def facts(title):
+    return {'application': 'editor.exe', 'window_title': title, 'activity_seconds': 1,
+            'browser': None, 'media': None, 'user_apps': []}
+
+
+class StreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_video_continues_before_terminal_and_rejects_old_reference(self):
+        first_video, second_video, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        acknowledged = []
+        sent = []
+        transport = live_transport(CONFIG)
+        outputs = []
+        session = LiveSession(CONFIG, outputs.append, lambda: None, lambda: transport)
+
+        async def next_video(ws):
+            async for msg in ws:
+                request = msg.json()
+                sent.append(request)
+                if 'video' in request.get('realtimeInput', {}):
+                    return
+            self.fail('fixture socket closed before next JPEG')
+
+        async def endpoint(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            setup = (await ws.receive_json())['setup']
+            self.assertTrue(setup['proactivity']['proactiveVideo'])
+            self.assertEqual(setup['generationConfig']['thinkingConfig'], {'thinkingLevel': 'MINIMAL'})
+            await ws.send_json({'setupComplete': {}})
+            await next_video(ws)
+            old = next(iter(transport.observations))
+            await ws.send_json({'serverContent': {'turnComplete': True, 'interactionStatus': 'IN_PROGRESS'}})
+            first_video.set()
+            await next_video(ws)
+            fresh = next(iter(transport.observations))
+            self.assertNotEqual(old, fresh)
+            second_video.set()
+            for key in (old, fresh):
+                await ws.send_json({'toolCall': {'functionCalls': [{'id': key, 'name': REPORT,
+                    'args': {'observation_ref': key, 'assessment': ASSESSMENT, 'commentary_kind': 'NONE',
+                             'commentary_text': ''}}]}})
+                async for message in ws:
+                    value = message.json()
+                    if 'toolResponse' in value:
+                        acknowledged.append(value['toolResponse']['functionResponses'][0]['id'])
+                        break
+                self.assertIsNone(session.result if key == old else None)
+                await ws.send_json({'serverContent': {'turnComplete': True}})
+            await release.wait()
+            return ws
+
+        app = web.Application()
+        app.router.add_get('/live', endpoint)
+        async with TestServer(app) as server:
+            with patch('gemini_live.ENDPOINT', str(server.make_url('/live'))):
+                session.start('test-sprint', {'goal': 'Exercise'})
+                try:
+                    session.observe(facts('first'), frame('white'), 'first', time.monotonic())
+                    await asyncio.wait_for(first_video.wait(), 2)
+                    self.assertIsNone(session.result)
+                    session.observe(facts('second'), frame('grey'), 'second', time.monotonic())
+                    await asyncio.wait_for(second_video.wait(), 3)
+                    await until(lambda: session.result is not None)
+                    self.assertEqual(session.classifications, 1)
+                    self.assertEqual(transport.assessment_sources['video'], 1)
+                    await until(lambda: len(acknowledged) == 2)
+                    self.assertFalse(any(x.get('clientContent', {}).get('turnComplete') for x in sent))
+                finally:
+                    release.set()
+                    await session.close()
+
+    async def test_preamble_update_then_resume_restores_current_sprint(self):
+        sessions, updates = [], []
+        release = asyncio.Event()
+        resumed = asyncio.Event()
+
+        async def endpoint(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            setup = (await ws.receive_json())['setup']
+            sessions.append(setup)
+            await ws.send_json({'setupComplete': {}})
+            if len(sessions) == 1:
+                async for message in ws:
+                    update = message.json().get('contextUpdate')
+                    if update:
+                        updates.append(update)
+                        break
+                await ws.send_json({'sessionResumptionUpdate': {'resumable': True, 'newHandle': 'fixture-handle'}})
+                await ws.send_json({'goAway': {'timeLeft': '5s'}})
+            else:
+                resumed.set()
+            await release.wait()
+            return ws
+
+        app = web.Application()
+        app.router.add_get('/live', endpoint)
+        session = LiveSession(CONFIG, lambda _: None, lambda: None, lambda: live_transport(CONFIG))
+        async with TestServer(app) as server:
+            with patch('gemini_live.ENDPOINT', str(server.make_url('/live'))):
+                session.start('test-sprint', {'goal': 'First goal'})
+                try:
+                    await until(lambda: session.connection_state == 'CONNECTED')
+                    session.observe(facts('first'), None, 'first', time.monotonic())
+                    session.update_sprint({'goal': 'Revised goal'})
+                    session.observe(facts('other'), None, 'other', time.monotonic())
+                    await asyncio.wait_for(resumed.wait(), 4)
+                    self.assertIn('Revised goal', updates[0]['systemInstruction']['parts'][0]['text'])
+                    self.assertEqual(sessions[1]['sessionResumption'], {'handle': 'fixture-handle'})
+                    self.assertIn('Revised goal', sessions[1]['systemInstruction']['parts'][0]['text'])
+                finally:
+                    release.set()
+                    await session.close()
