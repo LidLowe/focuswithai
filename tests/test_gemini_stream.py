@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import time
 import unittest
@@ -95,6 +96,62 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(any(x.get('clientContent', {}).get('turnComplete') for x in sent))
                 finally:
                     release.set()
+                    await session.close()
+
+    async def test_pause_cancels_streaming_audio_and_rejects_late_pcm(self):
+        config = {**CONFIG, 'live_proactive': True}
+        outputs, cancellations = [], []
+        allow_late_packet = asyncio.Event()
+        transport = live_transport(config)
+        session = LiveSession(config, outputs.append, lambda: cancellations.append(True), lambda: transport)
+
+        def pcm(fill):
+            data = base64.b64encode(fill * 20).decode('ascii')
+            audio = {'mimeType': 'audio/pcm;rate=24000', 'data': data}
+            return {'serverContent': {'modelTurn': {'parts': [{'inlineData': audio}]}}}
+
+        async def endpoint(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.receive_json()
+            await ws.send_json({'setupComplete': {}})
+            async for message in ws:
+                if 'video' in message.json().get('realtimeInput', {}):
+                    break
+            ref = next(iter(transport.observations))
+            tool = {'id': 'voice', 'name': REPORT, 'args': {'observation_ref': ref, 'assessment': ASSESSMENT,
+                    'commentary_kind': 'NEXT_STEP', 'commentary_text': 'Сравни параметры цепи.'}}
+            await ws.send_json({'toolCall': {'functionCalls': [tool]}})
+            async for message in ws:
+                if 'toolResponse' in message.json():
+                    break
+            await ws.send_json(pcm(b'\x00\x00'))
+            await allow_late_packet.wait()
+            await ws.send_json(pcm(b'\x01\x00'))
+            await ws.send_json({'serverContent': {'turnComplete': True}})
+            async for _ in ws:
+                pass
+            return ws
+
+        app = web.Application()
+        app.router.add_get('/live', endpoint)
+        async with TestServer(app) as server:
+            with patch('gemini_live.ENDPOINT', str(server.make_url('/live'))):
+                session.start('test-sprint', {'goal': 'Exercise'})
+                try:
+                    session.observe(facts('first'), frame('white'), 'first', time.monotonic())
+                    await until(lambda: any(event.kind == 'AUDIO' for event in outputs))
+                    self.assertEqual([event.kind for event in outputs], ['COMMENTARY', 'AUDIO'])
+                    already_cancelled = len(cancellations)
+                    session.hold('paused', paused=True)
+                    allow_late_packet.set()
+                    await until(lambda: transport.turn_started is None)
+                    self.assertEqual([event.kind for event in outputs], ['COMMENTARY', 'AUDIO'])
+                    self.assertEqual(len(cancellations), already_cancelled + 1)
+                    self.assertEqual(session.connection_state, 'CONNECTED')
+                    self.assertEqual(session.analysis_state, 'PAUSED')
+                finally:
+                    allow_late_packet.set()
                     await session.close()
 
     async def test_preamble_update_then_resume_restores_current_sprint(self):
