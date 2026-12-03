@@ -116,6 +116,53 @@ Protocol diagnostics now store opaque per-process call and frame references,
 generation starts, acknowledgements and terminal event categories in the
 existing bounded export. The diagnostics omit payload contents.
 
+A second 2/2-second run with those diagnostics completed 600 s. It recorded a
+generation timeout, one reconnect, and an assessment in 23 of 30 scenes. Two
+frame references each appeared in two distinct tool call IDs. That confirms
+that a repeated observation can arrive as new calls. The long series of 24
+calls did not recur, and its server-side cause remains unverified. Four short
+real API probes also tested the legacy acknowledgement and explicit accept,
+reject, and speak outcomes. All four reached a terminal event. The three
+silent trials emitted zero PCM and the authorized trial emitted 11 chunks.
+
+## Stabilized runtime
+
+The transport has one generation lifecycle. The writer may continue video
+while a generation is active. Explicit assessments wait for `turnComplete`
+or `IDLE`. A repeated call ID gets its cached acknowledgement and adds no
+assessment. Rejected or duplicate calls and unauthorized PCM cannot extend the
+5.5-second silent-progress deadline. Authorized PCM keeps a separate speech
+deadline and an independent hard cap. The WebSocket `toolCallCancellation`
+message is a server notification. Client activity start requires disabling
+automatic activity detection, so this video configuration recovers by
+resuming the socket and retries with a clean session if a resumed stall repeats.
+[WebSocket generation and cancellation semantics](https://aistudio.google.com/api-reference/live#BidiGenerateContentServerContent)
+
+The dispatcher schedules the first assessment with an 850 ms proactive grace
+when video is available, plus separate overdue, confirmation, manual, and
+recovery paths. Each explicit dispatch receives its own sequence and request
+reference. A preliminary 120-second test exposed reuse of the scene event
+sequence on later explicit requests. The dispatcher now allocates a new ID for
+every dispatch. The replay compares the candidate at 6-second fallback and
+8-second static refresh with the previous 8/8 and 2/2 settings.
+
+Local capture maintains its configured cadence. Only changed frames and static
+refreshes enter the video queue. A fresh verified frame remains available to
+explicit assessments after deduplication. The dispatcher permits evidence up
+to two seconds old and gives a capture request up to 1.5 seconds before reporting
+visual evidence unavailable. It references the exact recently sent image when
+that same verified capture is available. It bounds combined image sends at
+one per second.
+
+The semantic scene heuristic uses the existing downsampled fingerprint and
+discounts uniform brightness shifts. A material scene change, foreground
+transition, or validated browser context transition invalidates old work. A
+Frame Code establishes the referenced frame's identity. Classification quality
+still depends on the actual evidence and the model. The native Decision Engine
+requires an independent assessment that reaches the persistence deadline before
+intervention eligibility. Local commentary policy checks permission before
+server speech and again before playback.
+
 ## References
 
 - [Live overview](https://aistudio.google.com/docs/live-api)

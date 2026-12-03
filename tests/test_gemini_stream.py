@@ -104,6 +104,56 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(GenerationStalled):
             transport.check_generation(generation.progress + 13, 25)
 
+    async def test_stalled_generation_recovers_cleanly_when_resume_is_rejected(self):
+        config = {**CONFIG, 'activity_send_remote_images': False}
+        setups, transports = [], []
+
+        async def endpoint(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            setup = (await ws.receive_json())['setup']
+            setups.append(setup['sessionResumption'])
+            socket_number = len(setups)
+            if socket_number == 2:
+                await ws.close(code=1008)
+                return ws
+            await ws.send_json({'setupComplete': {}})
+            if socket_number == 1:
+                await ws.send_json({'sessionResumptionUpdate': {'resumable': True, 'newHandle': 'test-resume'}})
+            async for message in ws:
+                data = message.json()
+                request_data = data.get('clientContent', {})
+                if not request_data.get('turnComplete'):
+                    continue
+                ref = transports[-1].generation.request.ref
+                await ws.send_json({'toolCall': {'functionCalls': [{'id': f'call-{socket_number}', 'name': REPORT,
+                    'args': {'observation_ref': ref, 'assessment': ASSESSMENT}}]}})
+                if socket_number == 3:
+                    await ws.send_json({'serverContent': {'turnComplete': True}})
+            return ws
+
+        def factory():
+            transport = live_transport(config)
+            transports.append(transport)
+            return transport
+
+        app = web.Application()
+        app.router.add_get('/live', endpoint)
+        session = LiveSession(config, lambda _: None, lambda: None, factory)
+        async with TestServer(app) as server:
+            with patch('gemini_live.ENDPOINT', str(server.make_url('/live'))):
+                session.start('sprint', {'goal': 'Circuit exercise'})
+                try:
+                    session.observe(facts('work'), None, 'work', time.monotonic())
+                    await until(lambda: session.classifications == 1 and transports[0].generation.tool_sent is not None)
+                    transports[0].generation.progress -= 6
+                    await until(lambda: session.classifications == 2, timeout=5)
+                    self.assertEqual(setups, [{}, {'handle': 'test-resume'}, {}])
+                    self.assertEqual(session.result.classification.value, ASSESSMENT['classification'])
+                finally:
+                    await session.close()
+
+
     async def test_video_continues_before_terminal_and_rejects_old_reference(self):
         first_video, second_video, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         acknowledged = []
