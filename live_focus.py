@@ -25,7 +25,7 @@ class LiveFocus:
         self.session = LiveSession({**DEFAULTS, **config}, self.output, self.audio.cancel,
                                    transport_factory or (lambda: live_transport(config, profiler=profiler)),
                                    observation_current=self.current, profiler=profiler,
-                                   refresh_visual=self.refresh_visual)
+                                   refresh_visual=self.refresh_visual, latest_visual=self.latest_visual)
         self.gate = CommentaryGate(config, number(config, 'focus_cooldown_seconds', 45, 15, 300))
         self.allow_images = config.get('activity_send_remote_images') is True
         self.focus_audio = config.get('focus_audio', True)
@@ -59,7 +59,7 @@ class LiveFocus:
     def current(self, stamp):
         phase = self.owner.phase()
         acq = self.owner.acquisition
-        signature = (phase.context, *acq.context.observation_key())
+        signature = (phase.context, *acq.observation_key())
         return (phase.active and not self.session.block_reason and self.owner.use_ai() and self.owner.phase_key == phase.key
                 and stamp == self.session.stream.stamp and signature == self.owner.signature
                 and signature == self.session.stream.window_key
@@ -70,6 +70,9 @@ class LiveFocus:
             return None
         frame = await self.owner.acquisition.capture_for_refresh()
         return frame if self.current(stamp) else None
+
+    def latest_visual(self, stamp):
+        return self.owner.acquisition.latest_verified_frame if self.allow_images and self.current(stamp) else None
 
     def sound_allowed(self):
         return (self.sound_enabled() and self.focus_audio and self.audio.volume > 0

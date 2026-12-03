@@ -248,7 +248,7 @@ class FocusController:
                 self.profile_settling = (recording.id, clock()) if not (private or idle) else None
             self.acquisition.sample(now, window, idle=idle or not self.use_ai())
             context = self.acquisition.context
-            signature = (phase.context, *context.observation_key())
+            signature = (phase.context, *self.acquisition.observation_key())
             if signature != self.signature:
                 new_context = self.signature is None or self.signature[0] != phase.context
                 self.decision.reset(keep_correction=not new_context)

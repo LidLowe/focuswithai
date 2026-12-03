@@ -74,6 +74,8 @@ class Acquisition:
         self.last_capture_tick = None
         self.last_unchanged_at = None
         self.last_visual_change_at = None
+        self.scene_anchor = None
+        self.semantic_scene = 0
         refresh = config.get('live_video_refresh_seconds', 8)
         self.video_refresh = refresh if (config.get('gemini_live_model') == 'gemini-4-live'
                                          and type(refresh) is int and 1 <= refresh <= 120) else None
@@ -127,6 +129,7 @@ class Acquisition:
         self.context.frame = self.context.frame_checked_at = None
         self.latest_verified_frame = None
         self.last_capture_tick = self.last_unchanged_at = self.last_visual_change_at = None
+        self.scene_anchor = None
 
     def suspend(self):
         self.active = False
@@ -229,6 +232,12 @@ class Acquisition:
                 if frame:
                     self.frames_captured += 1
                     self.latest_verified_frame = frame if not idle else None
+                    if self.video_refresh is not None and not idle:
+                        if self.scene_anchor is None:
+                            self.scene_anchor = frame
+                        elif frame.significantly_differs(self.scene_anchor):
+                            self.scene_anchor = frame
+                            self.semantic_scene += 1
                     self.last_capture = time.time()
                     self.last_size = {'width': frame.width, 'height': frame.height, 'bytes': len(frame.data)}
                     self.last_source_size = frame.source_size
@@ -292,6 +301,10 @@ class Acquisition:
 
     def foreground_is_current(self):
         return not self.windows or self.windows.foreground() == self.context.window
+
+    def observation_key(self):
+        window, browser, source = self.context.observation_key()
+        return window, browser, self.semantic_scene if self.video_refresh is not None else source
 
     def status(self):
         browser = self.context.browser

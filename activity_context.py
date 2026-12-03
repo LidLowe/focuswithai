@@ -6,6 +6,7 @@ import ntpath
 import re
 from collections import deque
 from dataclasses import dataclass, field
+from statistics import median
 from urllib.parse import unquote, urlsplit
 
 from focus_meter import Foreground
@@ -126,6 +127,16 @@ class Frame:
             return True
         pairs = zip(self.fingerprint, other.fingerprint)
         return sum(abs(a - b) >= 12 for a, b in pairs) >= max(1, len(self.fingerprint) // 125)
+
+    def significantly_differs(self, other):
+        if self.source_key != other.source_key or (self.width, self.height) != (other.width, other.height):
+            return True
+        delta = [a - b for a, b in zip(self.fingerprint, other.fingerprint)]
+        if not delta:
+            return False
+        # Cancel a scene-wide brightness shift. Require changes across a substantial part of the image.
+        brightness = median(delta)
+        return sum(abs(value - brightness) >= 30 for value in delta) >= (len(delta) + 3) // 4
 
 
 class Privacy:

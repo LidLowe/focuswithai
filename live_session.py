@@ -85,13 +85,15 @@ class LiveTransport(ABC):
 
 
 class LiveSession:
-    def __init__(self, config, on_output, cancel_audio, factory, *, observation_current=None, profiler=None, refresh_visual=None):
+    def __init__(self, config, on_output, cancel_audio, factory, *, observation_current=None, profiler=None,
+                 refresh_visual=None, latest_visual=None):
         self.profiler = profiler
         self.streaming = config.get('gemini_live_model') == 'gemini-4-live'
         self.stream = ContextStream(profiler, streaming=self.streaming)
         self.native = None
         self.factory = factory
         self.refresh_visual = refresh_visual
+        self.latest_visual = latest_visual
         self.observation_current = observation_current
         self.model = config.get('gemini_live_model') or 'Gemini Live'
         self.on_output, self.cancel_audio = on_output, cancel_audio
@@ -445,6 +447,8 @@ class LiveSession:
                 streaming = getattr(transport, 'streaming', False)
                 if streaming:
                     transport.current = self.permitted
+                    transport.latest_visual = self.latest_visual
+                    transport.refresh_visual = self.refresh_visual
                     transport.initial_sprint = self.stream.latest[self.stream.sprint_kind]
                     transport.resume_handle = used_handle = resume_handle
                     if failures:

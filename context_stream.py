@@ -95,6 +95,7 @@ class ContextStream:
             'USER_APPS_CHANGED': facts['user_apps'],
             'SCREEN_FRAME': frame,
         }
+        old_foreground = self.latest.get('FOREGROUND_CHANGED')
         foreground_changed = self.window_key != window_key
         browser_changed = self.latest.get('BROWSER_CONTEXT_CHANGED') != values['BROWSER_CONTEXT_CHANGED']
         new_scene = foreground_changed or browser_changed
@@ -117,7 +118,9 @@ class ContextStream:
                     key: facts[key] for key in ('recent_switches', 'recent_classifications', 'distraction_score', 'recent_warnings')
                     if key in facts
                 })
-                self.put('OBSERVATION', (facts['activity_seconds'], 'foreground_change' if foreground_changed else 'browser_change'))
+                reason = ('foreground_change' if 'FOREGROUND_CHANGED' in changed and old_foreground != values['FOREGROUND_CHANGED']
+                          else 'browser_change' if browser_changed else 'visual_change')
+                self.put('OBSERVATION', (facts['activity_seconds'], reason))
             return bool(self.pending)
         turn_pending = 'ACTIVITY_DURATION' in self.pending
         if turn_pending:

@@ -148,6 +148,15 @@ class AcquisitionTests(unittest.IsolatedAsyncioTestCase):
         source.stop_capture()
         self.assertIsNone(source.latest_verified_frame)
 
+    def test_scene_fingerprint_ignores_small_changes_and_global_brightness(self):
+        reference = Frame(b'fixture', bytes([100] * 100), 80, 80, 1)
+        brightness = Frame(b'fixture', bytes([130] * 100), 80, 80, 2)
+        cursor = Frame(b'fixture', bytes([100] * 96 + [170] * 4), 80, 80, 2)
+        change = Frame(b'fixture', bytes([100] * 65 + [170] * 35), 80, 80, 2)
+        self.assertFalse(brightness.significantly_differs(reference))
+        self.assertFalse(cursor.significantly_differs(reference))
+        self.assertTrue(change.significantly_differs(reference))
+
 
 class ContextSettingsTests(unittest.IsolatedAsyncioTestCase):
     async def test_save_rejects_invalid_context_settings_and_new_runtime_reads_valid_settings(self):
